@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSlider,
     QStackedWidget,
     QSystemTrayIcon,
     QVBoxLayout,
@@ -593,7 +594,7 @@ class MainWindow(QMainWindow):
         sub.setProperty("class", "Muted")
         lay.addWidget(sub)
 
-        # Graphics & Upscaling Card
+        # Graphics & Upscaling Dropdowns Card
         card = QFrame()
         card.setProperty("class", "Card")
         grid = QGridLayout(card)
@@ -602,20 +603,31 @@ class MainWindow(QMainWindow):
         grid.setVerticalSpacing(10)
 
         self._f10_combos: dict[str, QComboBox] = {}
-        fields = list(F10_FIELD_SCHEMA.items())
-        for i, (key, meta) in enumerate(fields):
+        dropdown_fields = [
+            ("resolution", "输出分辨率", ["default", "3840x2160", "3440x1440", "2560x1440", "1920x1080", "1664x936", "1280x720"]),
+            ("scaling_mode", "原生渲染比例 (关闭超分时)", ["default", "1/1", "11/12", "5/6", "3/4", "2/3", "1/2"]),
+            ("upscaler", "超分辨率引擎 (DLSS / FSR)", ["default", "dlss", "fsr", "off"]),
+            ("upscaler_mode", "超分画质档位", ["default", "native", "ultra quality", "quality", "balanced", "performance", "ultra performance"]),
+            ("frame_generation", "帧生成倍率", ["default", "off", "2x", "3x", "4x"]),
+            ("frame_generator", "帧生成后端引擎", ["default", "dlss", "fsr", "mvfg"]),
+            ("reflex", "NVIDIA Reflex 低延迟", ["default", "off", "on", "boost"]),
+            ("texture_detail", "流式贴图细节", ["default", "full", "1 level down", "2 levels down"]),
+            ("texture_upgrades_a_frame", "每帧最大贴图升级数", ["default", "1", "2", "5", "10", "20", "40"]),
+            ("first_person", "第一人称视角", ["default", "off", "on"]),
+        ]
+        for i, (key, label_txt, opts) in enumerate(dropdown_fields):
             row = i // 2
             col = (i % 2) * 2
-            lbl = QLabel(meta["label"])
+            lbl = QLabel(label_txt)
             lbl.setStyleSheet("font-size: 12px; color: #CBD5E1;")
             cb = QComboBox()
-            cb.addItems(meta["options"])
+            cb.addItems(opts)
             self._f10_combos[key] = cb
             grid.addWidget(lbl, row, col)
             grid.addWidget(cb, row, col + 1)
 
         # Extra rows: Frame Rate, Stream Budget, DLSS Preset, Kept Mips Cap
-        base_r = (len(fields) + 1) // 2
+        base_r = (len(dropdown_fields) + 1) // 2
         self.f10_fps_cb = QComboBox()
         self.f10_fps_cb.addItems(["30", "40", "60"])
         self.f10_stream_edit = QLineEdit()
@@ -633,10 +645,68 @@ class MainWindow(QMainWindow):
 
         grid.addWidget(QLabel("DLSS 模型预设 (推荐 K / E)"), base_r + 1, 0)
         grid.addWidget(self.f10_dlss_preset_cb, base_r + 1, 1)
-        grid.addWidget(QLabel("残留 Mip 缓存上限 LARP_KEPT_MIPS_MB"), base_r + 1, 2)
+        grid.addWidget(QLabel("着色器/残留 Mip 缓存上限 (MB)"), base_r + 1, 2)
         grid.addWidget(self.f10_kept_mips_edit, base_r + 1, 3)
 
         lay.addWidget(card)
+
+        # Sliders & Toggle Switches Card (Sharpening, Exposure EV, CVV, Motion Blur, VRS, Particle Shadows)
+        slider_card = QFrame()
+        slider_card.setProperty("class", "Card")
+        sl_lay = QVBoxLayout(slider_card)
+        sl_lay.setContentsMargins(18, 15, 18, 15)
+        sl_lay.setSpacing(12)
+        sl_lay.addWidget(self._make_card_title("精细滑块与功能开关"))
+
+        # Sharpening slider: 0 (off) .. 10 (1.0)
+        sh_row = QHBoxLayout()
+        sh_row.addWidget(QLabel("超分锐化强度："))
+        self.f10_sharp_slider = QSlider(Qt.Horizontal)
+        self.f10_sharp_slider.setRange(0, 10)
+        self.f10_sharp_val_lbl = QLabel("0.2")
+        self.f10_sharp_val_lbl.setMinimumWidth(46)
+        self.f10_sharp_val_lbl.setStyleSheet("font-weight: 700; color: #A3E635;")
+        self.f10_sharp_slider.valueChanged.connect(
+            lambda v: self.f10_sharp_val_lbl.setText("off" if v == 0 else f"{v / 10:.1f}".rstrip("0").rstrip("."))
+        )
+        sh_row.addWidget(self.f10_sharp_slider, 1)
+        sh_row.addWidget(self.f10_sharp_val_lbl)
+        sl_lay.addLayout(sh_row)
+
+        # Exposure EV slider: -8 .. +8 mapped to -2.0 .. +2.0 step 0.25
+        ev_row = QHBoxLayout()
+        ev_row.addWidget(QLabel("画面曝光补偿 (EV)："))
+        self.f10_ev_slider = QSlider(Qt.Horizontal)
+        self.f10_ev_slider.setRange(-8, 8)
+        self.f10_ev_val_lbl = QLabel("0.0 EV")
+        self.f10_ev_val_lbl.setMinimumWidth(56)
+        self.f10_ev_val_lbl.setStyleSheet("font-weight: 700; color: #38BDF8;")
+        self.f10_ev_slider.valueChanged.connect(self._on_ev_slider_changed)
+        ev_row.addWidget(self.f10_ev_slider, 1)
+        ev_row.addWidget(self.f10_ev_val_lbl)
+        sl_lay.addLayout(ev_row)
+
+        # Modern Toggle Switches Grid (2x2)
+        sw_grid = QGridLayout()
+        sw_grid.setHorizontalSpacing(24)
+        sw_grid.setVerticalSpacing(10)
+        self.sw_nvapi_cvv = ToggleSwitch(True)
+        self.sw_motion_blur = ToggleSwitch(False)
+        self.sw_vrs = ToggleSwitch(False)
+        self.sw_particle_shadows = ToggleSwitch(False)
+
+        sw_items = [
+            ("NVAPI CPU 直写显存 (nvapi_cvv)", self.sw_nvapi_cvv),
+            ("动态模糊 (motion_blur)", self.sw_motion_blur),
+            ("可变速率着色 (vrs_enabled)", self.sw_vrs),
+            ("粒子阴影 (shadow_particle_shadows)", self.sw_particle_shadows),
+        ]
+        for idx, (lbl_txt, sw) in enumerate(sw_items):
+            r, c = idx // 2, (idx % 2) * 2
+            sw_grid.addWidget(QLabel(lbl_txt), r, c)
+            sw_grid.addWidget(sw, r, c + 1, Qt.AlignRight)
+        sl_lay.addLayout(sw_grid)
+        lay.addWidget(slider_card)
 
         # Controls & First-Person Lock Card
         ctrl_card = QFrame()
@@ -704,8 +774,9 @@ class MainWindow(QMainWindow):
         for label, getter in [
             ("📂 打开 LARP 目录", lambda: self.state.get("larp_dir", "")),
             ("🎮 打开 GTA6 目录", lambda: self.state.get("game_dir", "")),
+            ("⚙ 打开配置目录", lambda: str(Path(self.state.get("larp_dir", "")) / "data" / "7952987A")),
             ("📄 打开日志目录", lambda: str(Path(self.state.get("larp_dir", "")) / "logs")),
-            ("🛡 打开配置备份目录", lambda: str(Path(self.state.get("larp_dir", "")) / "backup")),
+            ("🛡 打开备份目录", lambda: str(Path(self.state.get("larp_dir", "")) / "backup")),
         ]:
             btn = QPushButton(label)
             btn.setProperty("class", "SecondaryBtn")
@@ -1198,15 +1269,54 @@ class MainWindow(QMainWindow):
             self._refresh_backup_count()
             QMessageBox.information(self, "已关闭外置 DLSS 补帧", msg)
 
+    def _on_ev_slider_changed(self, steps: int) -> None:
+        ev = steps * 0.25
+        if ev > 0:
+            self.f10_ev_val_lbl.setText(f"+{ev:.2f}".rstrip("0").rstrip(".") + " EV")
+        elif ev < 0:
+            self.f10_ev_val_lbl.setText(f"{ev:.2f}".rstrip("0").rstrip(".") + " EV")
+        else:
+            self.f10_ev_val_lbl.setText("0.0 EV")
+
+    @staticmethod
+    def _format_ev_value(steps: int) -> str:
+        ev = steps * 0.25
+        if ev == 0:
+            return "0.0"
+        if abs(ev) in (1.0, 1.5, 2.0, 0.5):
+            return f"{ev:+.1f}"
+        return f"{ev:+.2f}"
+
     def _load_f10_into_ui(self) -> None:
         snap = self.cfg.read_f10_snapshot()
         for key, cb in self._f10_combos.items():
             val = snap.get(key, "default")
             idx = cb.findText(val)
-            if idx >= 0:
-                cb.setCurrentIndex(idx)
-            else:
-                cb.setCurrentIndex(0)
+            cb.setCurrentIndex(idx if idx >= 0 else 0)
+
+        # Sharpening slider
+        raw_sh = snap.get("upscaler_sharpening", "0.2")
+        try:
+            sh_int = 0 if raw_sh in ("off", "default") else max(0, min(10, round(float(raw_sh) * 10)))
+        except ValueError:
+            sh_int = 2
+        self.f10_sharp_slider.setValue(sh_int)
+        self.f10_sharp_val_lbl.setText("off" if sh_int == 0 else f"{sh_int / 10:.1f}".rstrip("0").rstrip("."))
+
+        # Exposure EV slider
+        raw_ev = snap.get("exposure", "0.0")
+        try:
+            ev_steps = 0 if raw_ev == "default" else max(-8, min(8, round(float(raw_ev) / 0.25)))
+        except ValueError:
+            ev_steps = 0
+        self.f10_ev_slider.setValue(ev_steps)
+        self._on_ev_slider_changed(ev_steps)
+
+        # Toggle switches
+        self.sw_nvapi_cvv.setChecked(snap.get("nvapi_cvv", "on") == "on", emit_signal=False)
+        self.sw_motion_blur.setChecked(snap.get("motion_blur", "off") == "on", emit_signal=False)
+        self.sw_vrs.setChecked(snap.get("vrs_enabled", "default") == "on", emit_signal=False)
+        self.sw_particle_shadows.setChecked(snap.get("shadow_particle_shadows", "off") == "on", emit_signal=False)
 
         idx_fps = self.f10_fps_cb.findText(snap.get("frame_rate", "60"))
         self.f10_fps_cb.setCurrentIndex(max(0, idx_fps))
@@ -1226,6 +1336,13 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "参数错误", "stream_budget 必须为 default 或正整数（MB），例如 2650。")
             return
         values = {k: cb.currentText() for k, cb in self._f10_combos.items()}
+        sh_v = self.f10_sharp_slider.value()
+        values["upscaler_sharpening"] = "off" if sh_v == 0 else ("1" if sh_v == 10 else f"{sh_v / 10:.1f}")
+        values["exposure"] = self._format_ev_value(self.f10_ev_slider.value())
+        values["nvapi_cvv"] = "on" if self.sw_nvapi_cvv.isChecked() else "off"
+        values["motion_blur"] = "on" if self.sw_motion_blur.isChecked() else "off"
+        values["vrs_enabled"] = "on" if self.sw_vrs.isChecked() else "default"
+        values["shadow_particle_shadows"] = "on" if self.sw_particle_shadows.isChecked() else "off"
         values["frame_rate"] = self.f10_fps_cb.currentText()
         values["stream_budget"] = sb
         values["dlss_preset"] = self.f10_dlss_preset_cb.currentText()

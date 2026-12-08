@@ -429,6 +429,7 @@ class ConfigManager:
             "frame_rate": opts.get("frame_rate", "60"),
             "stream_budget": opts.get("stream_budget", "default"),
             "resolution": st.get("resolution", "default"),
+            "scaling_mode": st.get("scaling_mode", "default"),
             "upscaler": st.get("upscaler", "default"),
             "upscaler_mode": st.get("upscaler_mode", "default"),
             "upscaler_sharpening": st.get("upscaler_sharpening", "default"),
@@ -465,6 +466,7 @@ class ConfigManager:
         )
         settings_keys = [
             "resolution",
+            "scaling_mode",
             "upscaler",
             "upscaler_mode",
             "upscaler_sharpening",

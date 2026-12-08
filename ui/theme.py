@@ -305,6 +305,32 @@ QProgressBar::chunk {
     border-radius: 4px;
 }
 
+/* Sliders (F10 Sync Panel) */
+QSlider::groove:horizontal {
+    height: 6px;
+    background: #1B2435;
+    border: 1px solid #2C3A52;
+    border-radius: 3px;
+}
+
+QSlider::sub-page:horizontal {
+    background: #76B900;
+    border-radius: 3px;
+}
+
+QSlider::handle:horizontal {
+    background: #A3E635;
+    border: 2px solid #0B0E14;
+    width: 16px;
+    height: 16px;
+    margin: -6px 0;
+    border-radius: 9px;
+}
+
+QSlider::handle:horizontal:hover {
+    background: #BEF264;
+}
+
 /* Scroll Areas */
 QScrollArea {
     border: none;
