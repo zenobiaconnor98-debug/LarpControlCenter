@@ -7,6 +7,16 @@
 
 ---
 
+## 📦 新手直接下载（无需安装 Python / 无需配置环境）
+
+不会用代码的用户请直接前往发行版页面下载单文件启动程序：
+
+1. 打开 **[Releases 最新发行版页面](https://github.com/zenobiaconnor98-debug/LarpControlCenter/releases/latest)**；
+2. 下载 **`LarpControlCenter.exe`**（单文件绿色版，或下载 `LarpControlCenter-v1.0.0-win64.zip` 解压）；
+3. **直接双击 `LarpControlCenter.exe`** 即可打开图形界面（推荐放入你的 LARP 目录中，首次打开会自动识别路径；若放在其他位置，按向导选择一次目录或一键从 GitHub 自动下载部署即可）。
+
+---
+
 ## 核心功能
 
 1. **首次启动初始化引导向导**
