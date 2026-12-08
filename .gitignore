@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.venv/
+venv/
+
+# PyInstaller build artifacts
+build/
+dist/
+
+# Local user state & temporary previews
+app_state.json
+assets/preview_*.png
+*.log
+*.bak
