@@ -13,5 +13,7 @@ dist/
 # Local user state & temporary previews
 app_state.json
 assets/preview_*.png
+tutorial/
+release_*/
 *.log
 *.bak

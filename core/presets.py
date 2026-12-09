@@ -6,7 +6,7 @@ Author: lfeit
 from __future__ import annotations
 
 APP_NAME = "Larp Control Center"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.2.0"
 APP_AUTHOR = "lfeit"
 TITLE_ID = "7952987A"
 

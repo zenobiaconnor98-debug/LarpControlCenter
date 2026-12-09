@@ -43,6 +43,8 @@ class HardwareSnapshot:
     gpu_driver: str = "未知"
     gpu_arch: str = ""
     is_rtx_30_series: bool = False
+    is_rtx_20_series: bool = False
+    is_rtx_40_or_50: bool = False
     vram_total_mib: int = 0
     vram_used_mib: int = 0
     vram_free_mib: int = 0
@@ -199,6 +201,8 @@ def _parse_nvidia_smi(snap: HardwareSnapshot) -> None:
             snap.gpu_util_pct = int(float(parts[5])) if parts[5].replace(".", "", 1).isdigit() else 0
             snap.gpu_temp_c = float(parts[6]) if parts[6].replace(".", "", 1).isdigit() else 0.0
             snap.is_rtx_30_series = bool(re.search(r"RTX\s*30\d{2}", snap.gpu_name, re.IGNORECASE))
+            snap.is_rtx_20_series = bool(re.search(r"RTX\s*20\d{2}", snap.gpu_name, re.IGNORECASE))
+            snap.is_rtx_40_or_50 = bool(re.search(r"RTX\s*[45]0\d{2}", snap.gpu_name, re.IGNORECASE))
 
     # Detailed query for BAR1 Memory Usage (Resizable BAR detection) & Architecture
     rc_q, q_out = _run_hidden(["nvidia-smi", "-q"], timeout=8)

@@ -16,6 +16,8 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
+import zipfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -152,26 +154,35 @@ class ConfigManager:
     def _write_kv_updates(path: Path, updates: dict[str, str]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         if not path.exists():
-            content = "\n".join(f"{k} = {v}" for k, v in updates.items()) + "\n"
+            prefix = "[picture]\n" if path.name.lower() == "settings.ini" else ""
+            content = prefix + "\n".join(f"{k} = {v}" for k, v in updates.items()) + "\n"
             path.write_text(content, encoding="utf-8")
             return
 
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
         remaining = dict(updates)
-        # Support alias texture_upgrades_a_frame <-> max_tex_upgrades_per_frame
+        written_keys: set[str] = set()
+        # Support alias texture_upgrades_a_frame <-> max_tex_upgrades_per_frame & deduplicate keys
         new_lines: list[str] = []
         for line in lines:
             stripped = line.strip()
             if stripped and not stripped.startswith((";", "#", "[")) and "=" in stripped:
                 key = stripped.split("=", 1)[0].strip()
+                if key in written_keys:
+                    continue
                 if key in remaining:
                     new_lines.append(f"{key} = {remaining.pop(key)}")
+                    written_keys.add(key)
                     continue
                 if key == "max_tex_upgrades_per_frame" and "texture_upgrades_a_frame" in remaining:
                     new_lines.append(f"{key} = {remaining.pop('texture_upgrades_a_frame')}")
+                    written_keys.add(key)
+                    written_keys.add("texture_upgrades_a_frame")
                     continue
                 if key == "texture_upgrades_a_frame" and "max_tex_upgrades_per_frame" in remaining:
                     new_lines.append(f"{key} = {remaining.pop('max_tex_upgrades_per_frame')}")
+                    written_keys.add(key)
+                    written_keys.add("max_tex_upgrades_per_frame")
                     continue
             new_lines.append(line)
 
@@ -220,11 +231,24 @@ class ConfigManager:
         # Also clean duplicate loose lines for keys we manage so there is no conflict
         managed_keys = set(env_updates.keys())
         if enable_mfg_unlocker is not None:
-            managed_keys.update({"LARP_MFG_UNLOCKER", "LARP_MFG_UNLOCKER_DLL", "LARP_STREAMLINE_DIR"})
+            managed_keys.update(
+                {
+                    "LARP_MFG_UNLOCKER",
+                    "LARP_MFG_UNLOCKER_DLL",
+                    "LARP_STREAMLINE_DIR",
+                    "LARP_FG_BACKEND",
+                }
+            )
         if clear_all_managed:
             managed_keys.update(
                 {
                     "LARP_DLSS_PRESET",
+                    "LARP_UPSCALER",
+                    "LARP_UPSCALER_SCALE",
+                    "LARP_REFLEX",
+                    "LARP_FRAME_GENERATION",
+                    "LARP_FRAME_GENERATOR",
+                    "LARP_FG_BACKEND",
                     "LARP_WAIT_SPIN_US",
                     "LARP_DSTORAGE_STAGING_MB",
                     "LARP_DSTORAGE_WORKERS",
@@ -258,6 +282,7 @@ class ConfigManager:
                 block_lines.append("$env:LARP_MFG_UNLOCKER = '1'")
                 block_lines.append("$env:LARP_MFG_UNLOCKER_DLL = Join-Path $bin 'mfg\\MFGUnlocker.dll'")
                 block_lines.append("$env:LARP_STREAMLINE_DIR = Join-Path $bin 'streamline'")
+                block_lines.append("$env:LARP_FG_BACKEND = 'streamline'")
             block_lines.append(LCC_BLOCK_END)
             block_str = "\n".join(block_lines)
 
@@ -347,6 +372,12 @@ class ConfigManager:
             f"DLSS Preset={env.get('LARP_DLSS_PRESET', 'K')}, Reflex={settings.get('reflex', 'boost')}"
         )
 
+    def check_dlss_upscaler_dll(self) -> tuple[bool, str]:
+        dlss_dll = self.larp_dir / "bin" / "dlss" / "nvngx_dlss.dll"
+        if dlss_dll.exists():
+            return True, str(dlss_dll)
+        return False, r"bin\dlss\nvngx_dlss.dll"
+
     def check_mfg_components(self) -> tuple[bool, list[str]]:
         missing: list[str] = []
         mfg_dll = self.larp_dir / "bin" / "mfg" / "MFGUnlocker.dll"
@@ -358,38 +389,198 @@ class ConfigManager:
                 missing.append(f"bin\\streamline\\{f}")
         return len(missing) == 0, missing
 
-    def set_rtx30_dlss_fg(self, enabled: bool) -> tuple[bool, str]:
-        self.create_backup("rtx30-dlss-fg")
-        if enabled:
-            ok, missing = self.check_mfg_components()
-            self._update_launch_ps1_env(
-                self._preserve_non_mfg_env(),
-                priority_above_normal=True,
-                enable_mfg_unlocker=True,
+    def import_mfg_components(self, src_path: str | Path) -> tuple[bool, str]:
+        """Import MFGUnlocker.dll & Streamline sl.*.dll from a user-selected ZIP or folder."""
+        src = Path(src_path)
+        if not src.exists():
+            return False, "所选文件或文件夹不存在。"
+        tmp_dir: Path | None = None
+        search_root = src
+        try:
+            if src.is_file() and src.suffix.lower() == ".zip":
+                tmp_dir = Path(tempfile.mkdtemp(prefix="lcc_mfg_imp_"))
+                with zipfile.ZipFile(src, "r") as zf:
+                    zf.extractall(tmp_dir)
+                search_root = tmp_dir
+
+            copied: list[str] = []
+            mfg_dir = self.larp_dir / "bin" / "mfg"
+            sl_dir = self.larp_dir / "bin" / "streamline"
+            dlss_dir = self.larp_dir / "bin" / "dlss"
+
+            for f in search_root.rglob("*.dll"):
+                low = f.name.lower()
+                dst: Path | None = None
+                if low == "mfgunlocker.dll":
+                    mfg_dir.mkdir(parents=True, exist_ok=True)
+                    dst = mfg_dir / "MFGUnlocker.dll"
+                elif low.startswith("sl.") and low.endswith(".dll"):
+                    sl_dir.mkdir(parents=True, exist_ok=True)
+                    dst = sl_dir / f.name
+                elif low.startswith("nvngx_dlss") and low.endswith(".dll"):
+                    dlss_dir.mkdir(parents=True, exist_ok=True)
+                    dst = dlss_dir / f.name
+                if dst is not None:
+                    shutil.copy2(f, dst)
+                    ads = str(dst) + ":Zone.Identifier"
+                    if os.path.exists(ads):
+                        try:
+                            os.remove(ads)
+                        except OSError:
+                            pass
+                    copied.append(str(dst.relative_to(self.larp_dir)))
+
+            if not copied:
+                return False, "所选路径中未找到 MFGUnlocker.dll、sl.*.dll 或 nvngx_dlss*.dll 组件文件。"
+            ok_all, still_missing = self.check_mfg_components()
+            self._log(f"[补帧组件导入] 已导入 {len(copied)} 个 DLL：{', '.join(copied)}")
+            if ok_all:
+                return True, f"成功导入 {len(copied)} 个组件，Streamline + MFGUnlocker 组件已完整！"
+            return True, f"已导入 {len(copied)} 个文件，但仍缺少：\n" + "\n".join(f"• {m}" for m in still_missing)
+        except Exception as exc:
+            return False, f"导入补帧组件失败：{exc}"
+        finally:
+            if tmp_dir:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def force_enable_dlss_upscaler(
+        self,
+        mode: str = "balanced",
+        preset: str = "K",
+        rtx30_dlss_fg_enabled: bool = False,
+    ) -> tuple[bool, str]:
+        """Force-lock DLSS Super Resolution via BOTH settings.ini ([picture]) AND launch.ps1 env vars."""
+        ok_dlss, dlss_info = self.check_dlss_upscaler_dll()
+        if not ok_dlss:
+            return (
+                False,
+                f"未检测到核心超分库 {dlss_info}！\n请先确保您使用的是 Windows NVIDIA 版 Larp 完整包（或通过【导入组件】补齐 nvngx_dlss.dll）。",
             )
+
+        self.create_backup("force-dlss-sr")
+        cur_st = self._read_kv(self.settings_path)
+        chosen_mode = cur_st.get("upscaler_mode", "default")
+        if chosen_mode in ("default", "off", ""):
+            chosen_mode = mode
+
+        self._write_kv_updates(
+            self.settings_path,
+            {
+                "upscaler": "dlss",
+                "upscaler_mode": chosen_mode,
+                "reflex": "boost",
+            },
+        )
+        env = self._preserve_non_mfg_env()
+        env["LARP_UPSCALER"] = "dlss"
+        env["LARP_UPSCALER_SCALE"] = chosen_mode
+        env["LARP_DLSS_PRESET"] = preset
+        env["LARP_REFLEX"] = "boost"
+        self._update_launch_ps1_env(
+            env,
+            priority_above_normal=True,
+            enable_mfg_unlocker=rtx30_dlss_fg_enabled,
+        )
+        msg = (
+            f"已双通道强制锁定 DLSS 超分（同时写入 settings.ini 与 launch.ps1 最高优先级环境变量）：\n"
+            f"• 超分引擎：DLSS（已校验 nvngx_dlss.dll 存在）\n"
+            f"• 超分档位：{chosen_mode}  |  模型预设：Transformer Preset {preset}\n"
+            f"• NVIDIA Reflex：Boost\n\n"
+            f"请通过本启动器（或 series-x.cmd）重启游戏生效，进游戏按 F10 可确认超分已锁定为 DLSS。"
+        )
+        self._log(f"[DLSS超分] 已强制锁定 LARP_UPSCALER=dlss, scale={chosen_mode}, preset={preset}")
+        return True, msg
+
+    def set_rtx30_dlss_fg(
+        self,
+        enabled: bool,
+        is_native_rtx40_plus: bool = False,
+        hags_enabled: bool = True,
+    ) -> tuple[bool, str]:
+        self.create_backup("rtx30-dlss-fg")
+        env = self._preserve_non_mfg_env()
+        if enabled:
+            ok_dlss, dlss_missing = self.check_dlss_upscaler_dll()
+            if not ok_dlss:
+                return (
+                    False,
+                    f"开启失败：缺少 DLSS 超分运行库 {dlss_missing}。\n帧生成依赖超分开启，请使用完整 NVIDIA 版 Larp 或先导入 DLSS 组件。",
+                )
+
+            if not is_native_rtx40_plus:
+                ok_mfg, missing = self.check_mfg_components()
+                if not ok_mfg:
+                    msg = (
+                        "开启未生效：检测到您的 Larp 目录缺少 RTX 20/30 系必需的补帧解锁组件！\n"
+                        "（官方 Larp 原始包默认不自带 MFGUnlocker 与 Streamline）\n\n"
+                        "缺少以下文件：\n"
+                        + "\n".join(f"• {m}" for m in missing)
+                        + "\n\n解决方法：点击按钮旁的【导入补帧组件】导入包含 MFGUnlocker.dll 与 sl.*.dll 的压缩包，补齐后再点开启即可生效！"
+                    )
+                    self._log(f"[DLSS补帧] 拦截：缺少组件 {', '.join(missing)}")
+                    return False, msg
+
+            # Frame generation REQUIRES upscaler = dlss (or fsr); enforce BOTH settings.ini AND launch.ps1 env!
+            cur_st = self._read_kv(self.settings_path)
+            chosen_mode = cur_st.get("upscaler_mode", "default")
+            if chosen_mode in ("default", "off", ""):
+                chosen_mode = "balanced"
+
             self._write_kv_updates(
                 self.settings_path,
-                {"frame_generator": "dlss", "frame_generation": "2x", "reflex": "boost"},
+                {
+                    "upscaler": "dlss",
+                    "upscaler_mode": chosen_mode,
+                    "frame_generator": "dlss",
+                    "frame_generation": "2x",
+                    "reflex": "boost",
+                },
             )
-            # Keep stream_budget safe if currently default or > 2800
+            env["LARP_UPSCALER"] = "dlss"
+            env["LARP_UPSCALER_SCALE"] = chosen_mode
+            env["LARP_DLSS_PRESET"] = env.get("LARP_DLSS_PRESET", "K") or "K"
+            env["LARP_FRAME_GENERATOR"] = "dlss"
+            env["LARP_FRAME_GENERATION"] = "2x"
+            env["LARP_REFLEX"] = "boost"
+
+            self._update_launch_ps1_env(
+                env,
+                priority_above_normal=True,
+                enable_mfg_unlocker=(not is_native_rtx40_plus),
+            )
+
+            # Keep stream_budget safe on 8GB cards when FG is turned on
             opts = self._read_kv(self.options_path)
             sb = opts.get("stream_budget", "default")
-            if sb.isdigit() and int(sb) > 2800:
+            if sb.isdigit() and int(sb) > 2800 and not is_native_rtx40_plus:
                 self._write_kv_updates(self.options_path, {"stream_budget": "2650"})
-            if not ok:
+
+            hags_warn = ""
+            if not hags_enabled:
+                hags_warn = "\n\n⚠ 特别提醒：检测到您尚未开启 Windows【硬件加速 GPU 计划 (HAGS)】，请去 Windows 设置 → 系统 → 显示 → 图形设置中开启并重启电脑，否则补帧无法生效！"
+
+            if is_native_rtx40_plus:
                 msg = (
-                    "已写入 RTX 30 系强制 DLSS 补帧配置，但检测到缺少以下运行库组件：\n"
-                    + "\n".join(f"• {m}" for m in missing)
-                    + "\n请将对应 DLL 补齐到 Larp 目录后重启游戏。"
+                    "已强制开启 RTX 40/50 系原生 DLSS 2x 补帧 + DLSS 超分 (Preset K) + Reflex Boost！\n"
+                    "（已同时写入 settings.ini 与 launch.ps1 最高优先级环境变量，重启游戏即可生效）"
+                    + hags_warn
                 )
-                self._log(f"[DLSS补帧] 警告：缺少组件 {', '.join(missing)}")
-                return True, msg
-            msg = "已开启 RTX 30 系强制 DLSS 补帧（Streamline + MFGUnlocker + Reflex Boost），重启游戏生效。"
-            self._log(f"[DLSS补帧] {msg}")
+            else:
+                msg = (
+                    "已强制开启 RTX 20/30 系 DLSS 2x 补帧（Streamline + MFGUnlocker + DLSS 超分 + Reflex Boost）！\n"
+                    "• 已校验全部 DLL 组件完整\n"
+                    "• 已同时写入 settings.ini 与 launch.ps1 环境变量（绕过设置失效问题）\n"
+                    "• 请务必通过本启动器（或 series-x.cmd）重启游戏生效，勿直接双击 bin\\larp.exe！"
+                    + hags_warn
+                )
+            self._log(f"[DLSS补帧] {msg.splitlines()[0]}")
             return True, msg
         else:
+            env.pop("LARP_FRAME_GENERATOR", None)
+            env.pop("LARP_FRAME_GENERATION", None)
+            env.pop("LARP_FG_BACKEND", None)
             self._update_launch_ps1_env(
-                self._preserve_non_mfg_env(),
+                env,
                 priority_above_normal=True,
                 enable_mfg_unlocker=False,
             )
@@ -397,9 +588,24 @@ class ConfigManager:
                 self.settings_path,
                 {"frame_generator": "fsr"},
             )
-            msg = "已关闭 RTX 30 系外置 DLSS 补帧，已回退为原生 FSR 3.1.6 补帧（重启游戏生效）。"
+            msg = "已关闭强制 DLSS 补帧，已回退为原生 FSR 3.1.6 补帧（重启游戏生效）。"
             self._log(f"[DLSS补帧] {msg}")
             return True, msg
+
+    def read_stream_budget(self) -> str:
+        opts = self._read_kv(self.options_path)
+        return opts.get("stream_budget", "default") or "default"
+
+    def set_stream_budget(self, value: str) -> tuple[bool, str]:
+        val = value.strip().lower()
+        if val != "default" and (not val.isdigit() or not (1000 <= int(val) <= 6500)):
+            return False, "stream_budget 必须为 default 或 1000 ~ 6500 之间的整数 (MB)。"
+        self.create_backup("stream-budget")
+        self._write_kv_updates(self.options_path, {"stream_budget": val})
+        label = "default（由 Larp 自动按显存决定）" if val == "default" else f"{val} MB"
+        msg = f"已自动备份旧配置，并将 options.ini 中的 stream_budget 更新为 {label}（重启游戏生效）。"
+        self._log(f"[显存预算] stream_budget = {val}")
+        return True, msg
 
     def _preserve_non_mfg_env(self) -> dict[str, str]:
         cur = self.read_launch_env()
@@ -410,6 +616,11 @@ class ConfigManager:
             "LARP_FIRST_PERSON",
             "LARP_LMB_MELEE",
             "LARP_DLSS_PRESET",
+            "LARP_UPSCALER",
+            "LARP_UPSCALER_SCALE",
+            "LARP_REFLEX",
+            "LARP_FRAME_GENERATOR",
+            "LARP_FRAME_GENERATION",
             "LARP_WAIT_SPIN_US",
             "LARP_DSTORAGE_STAGING_MB",
             "LARP_DSTORAGE_WORKERS",
@@ -547,6 +758,74 @@ class ConfigManager:
         self.worldsmith_settings_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
 
     # ── Utility Toolbox Actions ─────────────────────────────────────────────
+    def repair_terrain_textures(
+        self,
+        vram_total_mib: int = 8192,
+        ultra_mode: bool = False,
+    ) -> tuple[bool, str]:
+        """Fix blurry terrain/ground textures caused by aggressive auto stream_budget clamp & mip LOD bias."""
+        self.create_backup("texture-repair")
+
+        vram_gb = vram_total_mib / 1024.0 if vram_total_mib > 0 else 8.0
+        if ultra_mode or vram_gb >= 15.0:
+            budget = "5800"
+            tier_label = "大显存高清模式 (5800 MB)"
+            rebalance = False
+        elif vram_gb >= 10.0:
+            budget = "4600"
+            tier_label = "10~12GB 显存模式 (4600 MB)"
+            rebalance = False
+        elif vram_gb >= 7.0:
+            budget = "2650"
+            tier_label = "8GB 显存防爆清晰模式 (2650 MB)"
+            rebalance = True
+        else:
+            budget = "2200"
+            tier_label = "6GB 显存稳帧模式 (2200 MB)"
+            rebalance = True
+
+        self._write_kv_updates(self.options_path, {"stream_budget": budget})
+
+        st_updates: dict[str, str] = {
+            "texture_detail": "full",
+            "texture_level_bias": "-1",
+            "texture_streaming_quality": "ultra" if (ultra_mode or vram_gb >= 11.5) else "high",
+            "texture_upgrades_a_frame": "40" if (ultra_mode or vram_gb >= 11.5) else "20",
+            "texture_distance_all": "1.5" if (ultra_mode or vram_gb >= 11.5) else "default",
+            "texture_distance_high_mat": "0.5" if (ultra_mode or vram_gb >= 11.5) else "default",
+            "deepsurface_quality": "high",
+            "pom_quality": "high",
+            "upscaler_sharpening": "0.4",
+            "object_detail_distance": "default",
+        }
+        if rebalance:
+            # Free ~600-900 MB of non-streamed render-target VRAM so the higher stream_budget fits cleanly
+            st_updates.update(
+                {
+                    "shadow_particle_shadows": "off",
+                    "volumetrics_quality": "medium",
+                    "reflection_quality": "medium",
+                    "mirror_quality": "low",
+                    "water_reflection_res_x": "512",
+                    "water_reflection_res_y": "256",
+                    "hair_gpu_memory_budget": "low",
+                }
+            )
+
+        self._write_kv_updates(self.settings_path, st_updates)
+
+        extra_note = "，并已自动压缩非关键体积雾/反射显存以防 8GB 显卡爆显存" if rebalance else ""
+        msg = (
+            f"地形与贴图模糊修复已应用（{tier_label}）：\n"
+            f"• stream_budget 已设为 {budget} MB（解除默认自动压低流式池导致的材质拒绝加载）\n"
+            f"• texture_level_bias = -1、texture_detail = full、texture_streaming_quality = {st_updates['texture_streaming_quality']}\n"
+            f"• texture_upgrades_a_frame = {st_updates['texture_upgrades_a_frame']}、地面深层材质与视差 (POM) = high、锐化 = 0.4\n"
+            f"• 已重置 object_detail_distance = default 防止远景杂物抢占近处地面预算{extra_note}。\n\n"
+            f"如游戏当前正在运行，请重启一次游戏使新的 stream_budget 完全生效。"
+        )
+        self._log(f"[材质修复] 已应用地形/材质清晰度修复方案：{tier_label}，修改前已自动备份。")
+        return True, msg
+
     def read_nv_profile(self) -> str:
         larp_exe = self.larp_dir / "bin" / "larp.exe"
         if not larp_exe.exists():

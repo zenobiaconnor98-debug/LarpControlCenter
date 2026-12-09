@@ -66,6 +66,15 @@ from core.presets import (
     GRAPHICS_PRESETS,
     PRESET_ORDER,
 )
+from core.trainer_manager import (
+    configure_menyoo_ini,
+    disable_all_trainers,
+    download_and_install_menyoo,
+    inspect_trainer_status,
+    install_menyoo_from_zip,
+    switch_to_menyoo_from_backup,
+    switch_to_worldsmith,
+)
 from ui.dialogs import BiosRebarGuideDialog, DisclaimerDialog, Rtx30FrameGenRiskDialog
 from ui.theme import apply_windows_dark_titlebar
 from ui.widgets import (
@@ -90,7 +99,7 @@ class HardwareScanWorker(QThread):
 
 
 class GitHubCheckWorker(QThread):
-    done = Signal(object)
+    done = Signal(object, object)
     failed = Signal(str)
 
     def __init__(self, repo: str, include_pre: bool = False) -> None:
@@ -100,8 +109,14 @@ class GitHubCheckWorker(QThread):
 
     def run(self) -> None:
         try:
-            rels = fetch_latest_releases(self.repo, include_prerelease=self.include_pre)
-            self.done.emit(rels)
+            all_rels = fetch_latest_releases(self.repo, include_prerelease=True)
+            if self.include_pre:
+                shown = all_rels
+            else:
+                shown = [r for r in all_rels if not r.prerelease]
+                if not shown:
+                    shown = fetch_latest_releases(self.repo, include_prerelease=False)
+            self.done.emit(shown, all_rels)
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -127,6 +142,29 @@ class GitHubUpdateWorker(QThread):
             self.done.emit(False, str(exc))
 
 
+class MenyooInstallWorker(QThread):
+    progress = Signal(int, int, float, str)
+    done = Signal(bool, str)
+
+    def __init__(self, larp_dir: str, open_key: str, language: str) -> None:
+        super().__init__()
+        self.larp_dir = larp_dir
+        self.open_key = open_key
+        self.language = language
+
+    def run(self) -> None:
+        try:
+            ok, msg = download_and_install_menyoo(
+                self.larp_dir,
+                open_key_name=self.open_key,
+                language=self.language,
+                progress_cb=lambda d, t, s, m: self.progress.emit(d, t, s, m),
+            )
+            self.done.emit(ok, msg)
+        except Exception as exc:
+            self.done.emit(False, str(exc))
+
+
 class MainWindow(QMainWindow):
     def __init__(self, state: AppState) -> None:
         super().__init__()
@@ -134,9 +172,13 @@ class MainWindow(QMainWindow):
         self.hw = HardwareSnapshot()
         self.log_res = LogAnalysisResult()
         self.latest_release: ReleaseInfo | None = None
+        self._available_releases: list[ReleaseInfo] = []
+        self._auto_upgrade_after_check: bool = False
+        self._gh_checked_once: bool = False
         self._hw_worker: HardwareScanWorker | None = None
         self._gh_check_worker: GitHubCheckWorker | None = None
         self._gh_upd_worker: GitHubUpdateWorker | None = None
+        self._menyoo_worker: MenyooInstallWorker | None = None
 
         # Game launch session monitor
         self._launch_ts: float | None = None
@@ -287,6 +329,9 @@ class MainWindow(QMainWindow):
             self._refresh_log_analysis()
         elif idx == 2:
             self._load_f10_into_ui()
+        elif idx == 3 and not self._gh_checked_once:
+            self._gh_checked_once = True
+            self._check_github_updates()
 
     # ── Page 1: Hardware Overview & 6-Tier Segmented Presets ────────────────
     def _build_overview_page(self) -> QWidget:
@@ -381,9 +426,82 @@ class MainWindow(QMainWindow):
         self.preset_meta_lbl.setProperty("class", "Muted")
         pc_lay.addWidget(self.preset_meta_lbl)
 
+        tex_quick_row = QHBoxLayout()
+        tex_quick_lbl = QLabel("地面/地形贴图发糊？一键解除默认流式池限制并修正 Mip 锐度：")
+        tex_quick_lbl.setProperty("class", "Muted")
+        self.home_tex_fix_btn = QPushButton("🎨 一键修复地形/材质模糊")
+        self.home_tex_fix_btn.setProperty("class", "SecondaryBtn")
+        self.home_tex_fix_btn.setCursor(Qt.PointingHandCursor)
+        self.home_tex_fix_btn.clicked.connect(lambda: self._run_texture_repair(ultra_mode=False))
+        tex_quick_row.addWidget(tex_quick_lbl, 1)
+        tex_quick_row.addWidget(self.home_tex_fix_btn)
+        pc_lay.addLayout(tex_quick_row)
+
         lay.addWidget(preset_card)
 
-        # Prominent RTX 30 Series Forced DLSS Frame Generation & DLSS Upscaler Quick Card
+        # Dedicated VRAM stream_budget Adjustment Card (with Clear Explanation)
+        sb_card = QFrame()
+        sb_card.setProperty("class", "Card")
+        sbl = QVBoxLayout(sb_card)
+        sbl.setContentsMargins(18, 15, 18, 15)
+        sbl.setSpacing(10)
+
+        sb_hdr = QHBoxLayout()
+        sb_hdr.addWidget(self._make_card_title("💾 显存流式预算调整（stream_budget）"))
+        sb_hdr.addStretch()
+        self.sb_current_badge = StatusBadge("当前：default", "blue")
+        sb_hdr.addWidget(self.sb_current_badge)
+        sbl.addLayout(sb_hdr)
+
+        sb_slider_row = QHBoxLayout()
+        sb_slider_row.addWidget(QLabel("流式池上限："))
+        self.sb_slider = QSlider(Qt.Horizontal)
+        self.sb_slider.setRange(36, 124)  # 36*50 = 1800 MB .. 124*50 = 6200 MB
+        self.sb_slider.setValue(53)       # 2650 MB
+        self.sb_val_lbl = QLabel("2650 MB")
+        self.sb_val_lbl.setMinimumWidth(78)
+        self.sb_val_lbl.setStyleSheet("font-weight: 700; color: #A3E635; font-size: 13px;")
+        self.sb_slider.valueChanged.connect(lambda v: self.sb_val_lbl.setText(f"{v * 50} MB"))
+        self.sb_apply_btn = QPushButton("应用此预算")
+        self.sb_apply_btn.setProperty("class", "PrimaryBtn")
+        self.sb_apply_btn.setCursor(Qt.PointingHandCursor)
+        self.sb_apply_btn.clicked.connect(self._apply_stream_budget_slider)
+        sb_slider_row.addWidget(self.sb_slider, 1)
+        sb_slider_row.addWidget(self.sb_val_lbl)
+        sb_slider_row.addWidget(self.sb_apply_btn)
+        sbl.addLayout(sb_slider_row)
+
+        sb_quick_row = QHBoxLayout()
+        for label, val in [
+            ("自动 (default)", "default"),
+            ("6GB 卡 (2200)", "2200"),
+            ("8GB 黄金值 (2650)", "2650"),
+            ("12GB 卡 (4200)", "4200"),
+            ("16GB+ 拉满 (5800)", "5800"),
+        ]:
+            b = QPushButton(label)
+            b.setProperty("class", "SecondaryBtn")
+            b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(lambda _c=False, v=val: self._apply_stream_budget_quick(v))
+            sb_quick_row.addWidget(b)
+        sb_quick_row.addStretch()
+        sbl.addLayout(sb_quick_row)
+
+        sb_explain = QLabel(
+            "📘 作用说明：stream_budget 决定游戏允许常驻显存的「地形、路面、建筑贴图与模型流式池」上限（写入 options.ini，重启游戏生效）。\n"
+            "• 调太低 / 8GB 卡用 default（自动压到 2418 MB）：贴图池被压死、频繁拒绝加载 → 地面发糊、贴图来回变清又变糊。\n"
+            "• 调太高（如 8GB 卡设 3400+ MB）：总显存冲破物理上限触发系统内存分页 → 撞车/切场景骤降到个位数帧甚至闪退。\n"
+            "• 各显存建议安全线：6GB 选 2000~2200 ｜ 8GB（3060Ti/3070/4060）选 2500~2700 ｜ 12GB 选 4000~4500 ｜ 16GB+ 选 5500~6200。"
+        )
+        sb_explain.setWordWrap(True)
+        sb_explain.setStyleSheet(
+            "background-color: #0E131D; border: 1px solid #1E293B; border-radius: 8px;"
+            "padding: 10px 12px; font-size: 12px; color: #CBD5E1; line-height: 1.45;"
+        )
+        sbl.addWidget(sb_explain)
+        lay.addWidget(sb_card)
+
+        # Prominent DLSS Frame Generation & DLSS Super Resolution Quick Card
         home_dlss_card = QFrame()
         home_dlss_card.setProperty("class", "CardWarn")
         hd_lay = QVBoxLayout(home_dlss_card)
@@ -391,7 +509,7 @@ class MainWindow(QMainWindow):
         hd_lay.setSpacing(10)
 
         hd_top = QHBoxLayout()
-        hd_title = QLabel("⚡ 强制开启 DLSS 补帧（RTX 30 系专属）与 DLSS 超分快捷控制")
+        hd_title = QLabel("⚡ 强制开启 DLSS 补帧（RTX 20/30/40/50 全系）与 DLSS 超分快捷控制")
         hd_title.setStyleSheet("font-size: 14px; font-weight: 700; color: #FDE68A;")
         self.home_dlss_fg_badge = StatusBadge("检测中...", "gray")
         hd_top.addWidget(hd_title)
@@ -400,14 +518,14 @@ class MainWindow(QMainWindow):
         hd_lay.addLayout(hd_top)
 
         self.home_dlss_desc = QLabel(
-            "RTX 30 系显卡可通过 Streamline + MFGUnlocker 强制开启 DLSS 2x 帧生成（开启前需阅读并确认 4 项安全风险）；也可一键强制锁定 DLSS 超分 (Preset K)。"
+            "双通道强制写入 settings.ini ([picture]) + launch.ps1 最高优先级环境变量（自动校验 nvngx_dlss.dll、HAGS 与补帧组件，解决开启没效果的问题）。"
         )
         self.home_dlss_desc.setProperty("class", "Muted")
         self.home_dlss_desc.setWordWrap(True)
         hd_lay.addWidget(self.home_dlss_desc)
 
         hd_btns = QHBoxLayout()
-        self.home_force_dlss_fg_btn = QPushButton("⚡ 强制开启 DLSS 补帧（RTX 30 系）")
+        self.home_force_dlss_fg_btn = QPushButton("⚡ 强制开启 DLSS 补帧")
         self.home_force_dlss_fg_btn.setProperty("class", "PrimaryBtn")
         self.home_force_dlss_fg_btn.setCursor(Qt.PointingHandCursor)
         self.home_force_dlss_fg_btn.clicked.connect(self._on_home_dlss_fg_btn_clicked)
@@ -417,6 +535,11 @@ class MainWindow(QMainWindow):
         self.home_force_dlss_sr_btn.setCursor(Qt.PointingHandCursor)
         self.home_force_dlss_sr_btn.clicked.connect(self._force_enable_dlss_upscaler)
 
+        self.home_import_mfg_btn = QPushButton("📦 导入补帧/DLSS 组件")
+        self.home_import_mfg_btn.setProperty("class", "SecondaryBtn")
+        self.home_import_mfg_btn.setCursor(Qt.PointingHandCursor)
+        self.home_import_mfg_btn.clicked.connect(self._import_mfg_components)
+
         self.home_risk_info_btn = QPushButton("查看 4 项补帧风险说明")
         self.home_risk_info_btn.setProperty("class", "SecondaryBtn")
         self.home_risk_info_btn.setCursor(Qt.PointingHandCursor)
@@ -424,6 +547,7 @@ class MainWindow(QMainWindow):
 
         hd_btns.addWidget(self.home_force_dlss_fg_btn)
         hd_btns.addWidget(self.home_force_dlss_sr_btn)
+        hd_btns.addWidget(self.home_import_mfg_btn)
         hd_btns.addWidget(self.home_risk_info_btn)
         hd_btns.addStretch()
         hd_lay.addLayout(hd_btns)
@@ -805,14 +929,24 @@ class MainWindow(QMainWindow):
         repo_row.addWidget(self.gh_repo_edit, 1)
         gh_lay.addLayout(repo_row)
 
+        gh_ver_row = QHBoxLayout()
+        gh_ver_row.addWidget(QLabel("选择目标更新版本："))
+        self.gh_ver_combo = QComboBox()
+        self.gh_ver_combo.addItem("（尚未获取列表，点击右侧检查或直接点一键热更新）")
+        self.gh_ver_combo.currentIndexChanged.connect(self._on_gh_ver_selected)
+        gh_ver_row.addWidget(self.gh_ver_combo, 1)
+        gh_lay.addLayout(gh_ver_row)
+
         gh_act_row = QHBoxLayout()
-        self.gh_pre_chk = QCheckBox("包含预发布测试版 (Pre-release)")
+        self.gh_pre_chk = QCheckBox("包含预发布测试版 (Pre-release，如 v1.3.0-rc.1)")
+        self.gh_pre_chk.toggled.connect(lambda _c: self._check_github_updates())
         self.gh_check_btn = QPushButton("检查最新版本")
         self.gh_check_btn.setProperty("class", "SecondaryBtn")
         self.gh_check_btn.clicked.connect(self._check_github_updates)
-        self.gh_upgrade_btn = QPushButton("一键热更新")
+        self.gh_upgrade_btn = QPushButton("🚀 一键热更新")
         self.gh_upgrade_btn.setProperty("class", "PrimaryBtn")
-        self.gh_upgrade_btn.setEnabled(False)
+        self.gh_upgrade_btn.setCursor(Qt.PointingHandCursor)
+        self.gh_upgrade_btn.setEnabled(True)
         self.gh_upgrade_btn.clicked.connect(self._run_github_upgrade)
 
         gh_act_row.addWidget(self.gh_pre_chk)
@@ -913,6 +1047,131 @@ class MainWindow(QMainWindow):
         ll.addWidget(launch_btn)
         lay.addWidget(l_card)
 
+        # Terrain & Texture Blur Repair Card
+        tex_card = QFrame()
+        tex_card.setProperty("class", "Card")
+        tl = QVBoxLayout(tex_card)
+        tl.setContentsMargins(18, 16, 18, 16)
+        tl.setSpacing(10)
+
+        t_hdr = QHBoxLayout()
+        t_hdr.addWidget(self._make_card_title("🎨 地形与材质模糊一键修复（Terrain & Texture Repair）"))
+        t_hdr.addStretch()
+        self.tex_fix_badge = StatusBadge("自动备份保护", "green")
+        t_hdr.addWidget(self.tex_fix_badge)
+        tl.addLayout(t_hdr)
+
+        t_desc = QLabel(
+            "专治 GTA6 地形发糊、贴图反复降级加载：自动解除默认过低的 stream_budget 限制，开启负值 Mip 锐度偏移 (texture_level_bias = -1)、"
+            "全精度流式材质、加快每帧贴图升级速度并开启地面深层/视差细节（8GB 显卡自动平衡次要特效显存防止掉帧）。"
+        )
+        t_desc.setProperty("class", "Muted")
+        t_desc.setWordWrap(True)
+        tl.addWidget(t_desc)
+
+        t_row = QHBoxLayout()
+        t_row.addWidget(QLabel("修复策略："))
+        self.tex_mode_cb = QComboBox()
+        self.tex_mode_cb.addItems([
+            "智能适配显存（推荐：8GB 卡自动调至 2650MB 防爆 + 负值 Mip 锐化）",
+            "大显存高清拉满（适合 12GB/16GB+ 显卡：5800MB 预算 + 超高流式）",
+        ])
+        t_row.addWidget(self.tex_mode_cb, 1)
+        self.tool_tex_fix_btn = QPushButton("🎨 立即修复地形材质模糊")
+        self.tool_tex_fix_btn.setProperty("class", "PrimaryBtn")
+        self.tool_tex_fix_btn.setCursor(Qt.PointingHandCursor)
+        self.tool_tex_fix_btn.clicked.connect(
+            lambda: self._run_texture_repair(ultra_mode=(self.tex_mode_cb.currentIndex() == 1))
+        )
+        t_row.addWidget(self.tool_tex_fix_btn)
+        tl.addLayout(t_row)
+        lay.addWidget(tex_card)
+
+        # Trainer Manager & One-Click Switcher Card (Menyoo DX12 / WorldSmith)
+        tr_card = QFrame()
+        tr_card.setProperty("class", "Card")
+        trl = QVBoxLayout(tr_card)
+        trl.setContentsMargins(18, 16, 18, 16)
+        trl.setSpacing(10)
+
+        tr_hdr = QHBoxLayout()
+        tr_hdr.addWidget(self._make_card_title("🎮 游戏修改器管理与一键换装（Menyoo DX12 / WorldSmith）"))
+        tr_hdr.addStretch()
+        self.trainer_badge = StatusBadge("检测中...", "gray")
+        tr_hdr.addWidget(self.trainer_badge)
+        trl.addLayout(tr_hdr)
+
+        self.trainer_info_lbl = QLabel(
+            "采用官方 mods\\MenyooDX12.dll 兼容模式部署，不改动 bin\\dxgi.dll，与 DLSS 补帧完美共存；自动备份旧修改器，随时一键互切。"
+        )
+        self.trainer_info_lbl.setProperty("class", "Muted")
+        self.trainer_info_lbl.setWordWrap(True)
+        trl.addWidget(self.trainer_info_lbl)
+
+        tr_cfg_row = QHBoxLayout()
+        tr_cfg_row.addWidget(QLabel("Menyoo 呼出热键："))
+        self.menyoo_key_cb = QComboBox()
+        self.menyoo_key_cb.addItems(["F8", "F4", "Insert", "F7"])
+        tr_cfg_row.addWidget(self.menyoo_key_cb)
+        tr_cfg_row.addSpacing(12)
+        tr_cfg_row.addWidget(QLabel("界面语言："))
+        self.menyoo_lang_cb = QComboBox()
+        self.menyoo_lang_cb.addItems(["zh-CN", "en-US"])
+        tr_cfg_row.addWidget(self.menyoo_lang_cb)
+        self.menyoo_save_cfg_btn = QPushButton("应用热键/语言")
+        self.menyoo_save_cfg_btn.setProperty("class", "SecondaryBtn")
+        self.menyoo_save_cfg_btn.setCursor(Qt.PointingHandCursor)
+        self.menyoo_save_cfg_btn.clicked.connect(self._save_menyoo_cfg)
+        tr_cfg_row.addWidget(self.menyoo_save_cfg_btn)
+        tr_cfg_row.addStretch()
+        trl.addLayout(tr_cfg_row)
+
+        tr_btn_row = QHBoxLayout()
+        self.btn_install_menyoo = QPushButton("⬇ 一键下载/换装 Menyoo DX12")
+        self.btn_install_menyoo.setProperty("class", "PrimaryBtn")
+        self.btn_install_menyoo.setCursor(Qt.PointingHandCursor)
+        self.btn_install_menyoo.clicked.connect(self._install_menyoo_github)
+
+        self.btn_switch_ws = QPushButton("🔄 切回 WorldSmith")
+        self.btn_switch_ws.setProperty("class", "SecondaryBtn")
+        self.btn_switch_ws.setCursor(Qt.PointingHandCursor)
+        self.btn_switch_ws.clicked.connect(self._switch_to_worldsmith)
+
+        self.btn_import_menyoo = QPushButton("📦 本地导入 ZIP")
+        self.btn_import_menyoo.setProperty("class", "SecondaryBtn")
+        self.btn_import_menyoo.setCursor(Qt.PointingHandCursor)
+        self.btn_import_menyoo.clicked.connect(self._import_menyoo_zip)
+
+        self.btn_disable_trainer = QPushButton("停用/备份修改器")
+        self.btn_disable_trainer.setProperty("class", "DangerBtn")
+        self.btn_disable_trainer.setCursor(Qt.PointingHandCursor)
+        self.btn_disable_trainer.clicked.connect(self._disable_trainers)
+
+        tr_btn_row.addWidget(self.btn_install_menyoo)
+        tr_btn_row.addWidget(self.btn_switch_ws)
+        tr_btn_row.addWidget(self.btn_import_menyoo)
+        tr_btn_row.addWidget(self.btn_disable_trainer)
+        tr_btn_row.addStretch()
+        trl.addLayout(tr_btn_row)
+
+        self.trainer_bar = QProgressBar()
+        self.trainer_bar.setRange(0, 100)
+        self.trainer_bar.setValue(0)
+        self.trainer_bar.setFixedHeight(8)
+        self.trainer_bar.setVisible(False)
+        trl.addWidget(self.trainer_bar)
+
+        tr_tip = QLabel(
+            "💡 Menyoo 跳过检查点位置：进游戏按 F8 → 其他选项 → 任务启动器 → 跳过当前任务阶段/检查点（按 Tab 可置顶到主菜单收藏夹）。"
+        )
+        tr_tip.setWordWrap(True)
+        tr_tip.setStyleSheet(
+            "background-color: #0E131D; border: 1px solid #1E293B; border-radius: 8px;"
+            "padding: 8px 12px; font-size: 12px; color: #94A3B8;"
+        )
+        trl.addWidget(tr_tip)
+        lay.addWidget(tr_card)
+
         # Utility Tools Card
         u_card = QFrame()
         u_card.setProperty("class", "Card")
@@ -988,12 +1247,17 @@ class MainWindow(QMainWindow):
         self._render_preset_info(pid)
         self._refresh_mode_badge()
         self._refresh_backup_count()
+        self._refresh_stream_budget_ui()
+        self._refresh_trainer_ui()
         self._load_f10_into_ui()
         self._check_nv_profile()
 
-        # Sync RTX 30 FG switch state from actual launch.ps1 if present
+        # Sync DLSS FG state from actual launch.ps1 & real DLL presence
         env = self.cfg.read_launch_env()
-        mfg_on = env.get("LARP_MFG_UNLOCKER") == "1"
+        ok_mfg, _ = self.cfg.check_mfg_components()
+        mfg_on = (env.get("LARP_MFG_UNLOCKER") == "1" and ok_mfg) or (
+            self.hw.is_rtx_40_or_50 and env.get("LARP_FRAME_GENERATOR") == "dlss"
+        )
         self.state.set("rtx30_dlss_fg_enabled", mfg_on)
         self._sync_rtx30_fg_controls(mfg_on)
 
@@ -1086,22 +1350,41 @@ class MainWindow(QMainWindow):
             self.clean_bg_btn.setEnabled(False)
         self.bg_apps_lbl.setText("\n".join(lines))
 
-        # RTX 30 DLSS FG Card eligibility
+        # DLSS FG Card eligibility (RTX 20/30 via Streamline+MFGUnlocker, RTX 40/50 Native)
         ok_dll, missing = self.cfg.check_mfg_components()
-        if snap.is_rtx_30_series:
+        ok_dlss, _ = self.cfg.check_dlss_upscaler_dll()
+        if snap.is_rtx_40_or_50:
             self.rtx30_fg_switch.setEnabled(True)
             self.home_force_dlss_fg_btn.setEnabled(True)
             self.rtx30_fg_action_btn.setEnabled(True)
-            comp_txt = "✓ Streamline & MFGUnlocker 组件完整" if ok_dll else f"⚠ 缺少组件：{', '.join(missing)}"
-            self.rtx30_status_lbl.setText(f"已识别 RTX 30 系显卡 ({snap.gpu_name}) · {comp_txt}")
+            dlss_txt = "✓ nvngx_dlss.dll 就绪" if ok_dlss else "⚠ 缺少 bin\\dlss\\nvngx_dlss.dll"
+            self.rtx30_status_lbl.setText(f"已识别 RTX 40/50 系显卡 ({snap.gpu_name}) · 支持原生 DLSS 补帧 · {dlss_txt}")
+            self.home_dlss_desc.setText(
+                f"已识别 {snap.gpu_name}（支持原生 DLSS 2x 帧生成，无需 MFGUnlocker）· {dlss_txt} · 双通道写入 settings.ini 与 launch.ps1 确保生效。"
+            )
+        elif snap.is_rtx_30_series or snap.is_rtx_20_series:
+            self.rtx30_fg_switch.setEnabled(True)
+            self.home_force_dlss_fg_btn.setEnabled(True)
+            self.rtx30_fg_action_btn.setEnabled(True)
+            hags_txt = "HAGS 已开" if snap.hags_enabled else "⚠ HAGS 未开启"
+            comp_txt = f"✓ 补帧组件完整 · {hags_txt}" if ok_dll else f"❌ 缺少补帧组件（点【导入补帧/DLSS 组件】补齐）：{len(missing)} 项"
+            self.rtx30_status_lbl.setText(f"已识别 {snap.gpu_name} · {comp_txt}")
+            self.home_dlss_desc.setText(
+                f"RTX 20/30 系需配合 Streamline + MFGUnlocker + HAGS 使用（官方 Larp 原包默认不带这些 DLL）。当前状态：{comp_txt}"
+            )
         else:
             self.rtx30_fg_switch.setEnabled(False)
             self.home_force_dlss_fg_btn.setEnabled(False)
             self.rtx30_fg_action_btn.setEnabled(False)
             self.rtx30_status_lbl.setText(
-                f"当前显卡为 {snap.gpu_name}，此强制替代开关仅适用于 RTX 30 系显卡（40/50 系请直接在 F10 开启原生 DLSS 补帧）。"
+                f"当前显卡为 {snap.gpu_name}（非 NVIDIA RTX 显卡），无法开启 NVIDIA DLSS 补帧，请在 F10 使用原生 FSR 3.1.6 补帧。"
             )
-        self._sync_rtx30_fg_controls(bool(self.state.get("rtx30_dlss_fg_enabled", False)))
+        env = self.cfg.read_launch_env()
+        actual_on = (env.get("LARP_MFG_UNLOCKER") == "1" and ok_dll) or (
+            snap.is_rtx_40_or_50 and env.get("LARP_FRAME_GENERATOR") == "dlss"
+        )
+        self.state.set("rtx30_dlss_fg_enabled", actual_on)
+        self._sync_rtx30_fg_controls(actual_on)
 
     def _refresh_log_analysis(self) -> None:
         res = analyze_larp_logs(self.state.get("larp_dir", ""), self.hw)
@@ -1221,53 +1504,88 @@ class MainWindow(QMainWindow):
         dlg = Rtx30FrameGenRiskDialog(self.hw, larp_version=ver, parent=self)
         if dlg.exec() == Rtx30FrameGenRiskDialog.Accepted:
             if not self.state.get("rtx30_dlss_fg_enabled", False):
-                ok, msg = self.cfg.set_rtx30_dlss_fg(True)
-                self.state.set("rtx30_dlss_fg_enabled", True)
-                self._sync_rtx30_fg_controls(True)
+                ok, msg = self.cfg.set_rtx30_dlss_fg(
+                    True,
+                    is_native_rtx40_plus=self.hw.is_rtx_40_or_50,
+                    hags_enabled=self.hw.hags_enabled,
+                )
+                self.state.set("rtx30_dlss_fg_enabled", ok)
+                self._sync_rtx30_fg_controls(ok)
                 self._refresh_backup_count()
-                QMessageBox.information(self, "已强制开启 DLSS 补帧", msg)
+                self._refresh_stream_budget_ui()
+                (QMessageBox.information if ok else QMessageBox.warning)(
+                    self, "已强制开启 DLSS 补帧" if ok else "缺少必需组件", msg
+                )
+
+    def _import_mfg_components(self) -> None:
+        fpath, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择包含 MFGUnlocker.dll / Streamline (sl.*.dll) 的 ZIP 压缩包",
+            "",
+            "ZIP 压缩包 (*.zip);;DLL 文件 (*.dll);;所有文件 (*.*)",
+        )
+        if not fpath:
+            return
+        ok, msg = self.cfg.import_mfg_components(fpath)
+        self._trigger_hw_scan(slow=False)
+        (QMessageBox.information if ok else QMessageBox.warning)(self, "导入补帧组件", msg)
 
     def _force_enable_dlss_upscaler(self) -> None:
         try:
-            snap = self.cfg.read_f10_snapshot()
-            snap["upscaler"] = "dlss"
-            snap["dlss_preset"] = "K"
-            snap["reflex"] = "boost"
-            if snap.get("upscaler_mode") in ("default", "off"):
-                snap["upscaler_mode"] = "performance"
-            self.cfg.save_f10_snapshot(
-                snap,
+            ok, msg = self.cfg.force_enable_dlss_upscaler(
+                mode="balanced",
+                preset="K",
                 rtx30_dlss_fg_enabled=bool(self.state.get("rtx30_dlss_fg_enabled", False)),
             )
             self._load_f10_into_ui()
             self._refresh_backup_count()
-            QMessageBox.information(
-                self,
-                "已强制开启 DLSS 超分",
-                "已自动备份旧配置，并强制锁定：\n• 超分引擎：DLSS\n• DLSS 模型预设：Transformer Preset K（锐利低拖影）\n• NVIDIA Reflex：Boost",
+            (QMessageBox.information if ok else QMessageBox.warning)(
+                self, "已强制开启 DLSS 超分" if ok else "缺少 DLSS 运行库", msg
             )
         except Exception as exc:
             QMessageBox.critical(self, "写入失败", str(exc))
 
     def _on_rtx30_fg_intent(self, desired_on: bool) -> None:
         if desired_on:
+            if self.hw.is_rtx_40_or_50:
+                ok, msg = self.cfg.set_rtx30_dlss_fg(
+                    True, is_native_rtx40_plus=True, hags_enabled=self.hw.hags_enabled
+                )
+                self.state.set("rtx30_dlss_fg_enabled", ok)
+                self._sync_rtx30_fg_controls(ok)
+                self._refresh_backup_count()
+                self._load_f10_into_ui()
+                (QMessageBox.information if ok else QMessageBox.warning)(
+                    self, "已强制开启原生 DLSS 补帧" if ok else "开启失败", msg
+                )
+                return
+
             ver = parse_local_larp_version(self.state.get("larp_dir", ""))
             dlg = Rtx30FrameGenRiskDialog(self.hw, larp_version=ver, parent=self)
             if dlg.exec() == Rtx30FrameGenRiskDialog.Accepted:
-                ok, msg = self.cfg.set_rtx30_dlss_fg(True)
-                self.state.set("rtx30_dlss_fg_enabled", True)
-                self._sync_rtx30_fg_controls(True)
+                ok, msg = self.cfg.set_rtx30_dlss_fg(
+                    True,
+                    is_native_rtx40_plus=False,
+                    hags_enabled=self.hw.hags_enabled,
+                )
+                self.state.set("rtx30_dlss_fg_enabled", ok)
+                self._sync_rtx30_fg_controls(ok)
                 self._refresh_backup_count()
-                QMessageBox.information(self, "已强制开启 DLSS 补帧", msg)
+                self._refresh_stream_budget_ui()
+                self._load_f10_into_ui()
+                (QMessageBox.information if ok else QMessageBox.warning)(
+                    self, "已强制开启 DLSS 补帧" if ok else "缺少补帧组件（开启未生效）", msg
+                )
             else:
                 self._sync_rtx30_fg_controls(False)
                 self.log_message("[DLSS补帧] 用户取消开启 RTX 30 系强制 DLSS 补帧。")
         else:
-            ok, msg = self.cfg.set_rtx30_dlss_fg(False)
+            ok, msg = self.cfg.set_rtx30_dlss_fg(False, is_native_rtx40_plus=self.hw.is_rtx_40_or_50)
             self.state.set("rtx30_dlss_fg_enabled", False)
             self._sync_rtx30_fg_controls(False)
             self._refresh_backup_count()
-            QMessageBox.information(self, "已关闭外置 DLSS 补帧", msg)
+            self._load_f10_into_ui()
+            QMessageBox.information(self, "已关闭强制 DLSS 补帧", msg)
 
     def _on_ev_slider_changed(self, steps: int) -> None:
         ev = steps * 0.25
@@ -1418,10 +1736,11 @@ class MainWindow(QMainWindow):
         os.startfile(str(p))
 
     def _check_github_updates(self) -> None:
+        if self._gh_check_worker and self._gh_check_worker.isRunning():
+            return
         repo = self.gh_repo_edit.text().strip() or DEFAULT_GITHUB_REPO
         self.state.set("github_repo", repo)
         self.gh_check_btn.setEnabled(False)
-        self.gh_upgrade_btn.setEnabled(False)
         self.gh_ver_badge.set_status("检查中...", "blue")
         self.gh_info_lbl.setText(f"正在查询 GitHub ({repo}) Releases...")
 
@@ -1430,36 +1749,93 @@ class MainWindow(QMainWindow):
         self._gh_check_worker.failed.connect(self._on_gh_check_failed)
         self._gh_check_worker.start()
 
-    def _on_gh_check_done(self, releases: list[ReleaseInfo]) -> None:
+    def _on_gh_ver_selected(self, idx: int) -> None:
+        if 0 <= idx < len(self._available_releases):
+            self.latest_release = self._available_releases[idx]
+
+    def _on_gh_check_done(self, releases: list[ReleaseInfo], all_releases: list[ReleaseInfo]) -> None:
         self.gh_check_btn.setEnabled(True)
-        if not releases:
+        self._available_releases = list(releases or [])
+        self.gh_ver_combo.blockSignals(True)
+        self.gh_ver_combo.clear()
+
+        if not self._available_releases:
+            self.latest_release = None
+            self.gh_ver_combo.addItem("未找到可用 Windows NVIDIA 发行版")
+            self.gh_ver_combo.blockSignals(False)
             self.gh_ver_badge.set_status("未找到发行版", "yellow")
-            self.gh_info_lbl.setText("未找到可用的 Windows NVIDIA 发行版。")
+            self.gh_info_lbl.setText("未找到可用的 Windows NVIDIA 发行版，可尝试勾选【包含预发布测试版】重试。")
+            self._auto_upgrade_after_check = False
             return
-        latest = releases[0]
+
+        for r in self._available_releases:
+            kind = "预发布" if r.prerelease else "正式版"
+            pkg = r.update_asset or r.full_asset
+            sz = f"{pkg.size_bytes / 1048576:.1f} MB" if pkg else "?"
+            self.gh_ver_combo.addItem(f"{r.tag_name}（{kind} · {r.published_at[:10]} · {sz}）")
+        self.gh_ver_combo.setCurrentIndex(0)
+        self.gh_ver_combo.blockSignals(False)
+
+        latest = self._available_releases[0]
         self.latest_release = latest
         local_ver = parse_local_larp_version(self.state.get("larp_dir", ""))
-        pre_tag = "（测试预发布）" if latest.prerelease else "（正式稳定版）"
+        pre_tag = "（预发布测试版）" if latest.prerelease else "（正式稳定版）"
+
+        newer_pre_hint = ""
+        if not self.gh_pre_chk.isChecked() and all_releases:
+            newest_any = all_releases[0]
+            if newest_any.prerelease and newest_any.tag_name.lower() != latest.tag_name.lower():
+                newer_pre_hint = f"（另有较新测试版 {newest_any.tag_name}，勾选上方【包含预发布测试版】即可升级）"
+
         if local_ver.lower() == latest.tag_name.lower():
             self.gh_ver_badge.set_status(f"已是最新 {local_ver}", "green")
-            self.gh_info_lbl.setText(f"本地版本 {local_ver} 已与远程最新 {latest.tag_name} {pre_tag} 一致。您仍可点击一键热更新进行覆盖修复。")
+            self.gh_info_lbl.setText(
+                f"本地版本 {local_ver} 已与当前所选 {latest.tag_name} {pre_tag} 一致{newer_pre_hint}。您仍可在下拉框选择其他版本或点击一键热更新覆盖修复。"
+            )
         else:
             self.gh_ver_badge.set_status(f"可更新：{local_ver} → {latest.tag_name}", "yellow")
-            self.gh_info_lbl.setText(f"发现新版本 {latest.tag_name} {pre_tag}（发布于 {latest.published_at[:10]}），点击【一键热更新】自动保留全部配置与日志。")
+            self.gh_info_lbl.setText(
+                f"发现可用版本 {latest.tag_name} {pre_tag}（发布于 {latest.published_at[:10]}）{newer_pre_hint}，点击【一键热更新】自动保留全部配置、Mods 与日志。"
+            )
         self.gh_upgrade_btn.setEnabled(True)
-        self.log_message(f"[GitHub] 本地 {local_ver} / 远程最新 {latest.tag_name}")
+        self.log_message(f"[GitHub] 本地 {local_ver} / 远程可用 {len(self._available_releases)} 个版本（最新 {latest.tag_name}）")
+
+        if self._auto_upgrade_after_check:
+            self._auto_upgrade_after_check = False
+            self._run_github_upgrade()
 
     def _on_gh_check_failed(self, err: str) -> None:
         self.gh_check_btn.setEnabled(True)
+        self._auto_upgrade_after_check = False
         self.gh_ver_badge.set_status("连接失败", "red")
         self.gh_info_lbl.setText(err)
         self.log_message(f"[GitHub] 检查更新失败：{err}")
 
     def _run_github_upgrade(self) -> None:
+        if self._gh_upd_worker and self._gh_upd_worker.isRunning():
+            return
         if not self.latest_release:
+            # Auto-check first, then start upgrading once fetched!
+            self._auto_upgrade_after_check = True
+            self._check_github_updates()
             return
         if self._is_larp_running():
             QMessageBox.warning(self, "请先关闭游戏", "检测到 larp.exe 正在运行，请先退出游戏后再执行热更新。")
+            return
+
+        local_ver = parse_local_larp_version(self.state.get("larp_dir", ""))
+        target_tag = self.latest_release.tag_name
+        pkg = self.latest_release.update_asset or self.latest_release.full_asset
+        pkg_name = pkg.name if pkg else "未知更新包"
+        if (
+            QMessageBox.question(
+                self,
+                "确认执行一键热更新",
+                f"当前本地版本：{local_ver}\n目标更新版本：{target_tag}\n将下载安装包：{pkg_name}\n\n"
+                "更新前会自动备份当前配置，并严格保留存档 (data)、着色器缓存 (cache)、Mods 与日志。\n是否立即开始更新？",
+            )
+            != QMessageBox.Yes
+        ):
             return
 
         # Auto backup and snapshot managed env before update
@@ -1468,7 +1844,9 @@ class MainWindow(QMainWindow):
 
         self.gh_upgrade_btn.setEnabled(False)
         self.gh_check_btn.setEnabled(False)
+        self.gh_ver_combo.setEnabled(False)
         self.gh_bar.setRange(0, 0)
+        self.gh_info_lbl.setText(f"正在从 GitHub 下载 {pkg_name}...")
 
         self._saved_f10_for_post_update = saved_f10
         self._gh_upd_worker = GitHubUpdateWorker(self.latest_release, self.state.get("larp_dir", ""))
@@ -1489,6 +1867,7 @@ class MainWindow(QMainWindow):
     def _on_gh_upd_done(self, ok: bool, msg: str) -> None:
         self.gh_check_btn.setEnabled(True)
         self.gh_upgrade_btn.setEnabled(True)
+        self.gh_ver_combo.setEnabled(True)
         self.gh_bar.setRange(0, 100)
         self.gh_bar.setValue(100 if ok else 0)
         if ok:
@@ -1501,9 +1880,11 @@ class MainWindow(QMainWindow):
             except Exception as exc:
                 self.log_message(f"[热更新] 重新合并 launch.ps1 优化项时出现警告：{exc}")
             self._sync_all_views()
+            self.gh_info_lbl.setText(msg)
             self.log_message(f"[热更新] {msg}")
             QMessageBox.information(self, "热更新完成", msg)
         else:
+            self.gh_info_lbl.setText(f"热更新失败：{msg}")
             self.log_message(f"[热更新] 失败：{msg}")
             QMessageBox.critical(self, "热更新失败", msg)
 
@@ -1532,7 +1913,193 @@ class MainWindow(QMainWindow):
         self._sync_all_views()
         QMessageBox.information(self, "已恢复默认", msg)
 
+    # ── Stream Budget & Trainer Switcher Actions ────────────────────────────
+    def _refresh_stream_budget_ui(self) -> None:
+        raw = self.cfg.read_stream_budget()
+        if raw.isdigit():
+            val = int(raw)
+            step = max(36, min(124, round(val / 50)))
+            self.sb_slider.blockSignals(True)
+            self.sb_slider.setValue(step)
+            self.sb_slider.blockSignals(False)
+            self.sb_val_lbl.setText(f"{val} MB")
+            self.sb_current_badge.set_status(f"当前：{val} MB", "green")
+        else:
+            self.sb_current_badge.set_status("当前：default（自动）", "blue")
+
+    def _apply_stream_budget_slider(self) -> None:
+        val = str(self.sb_slider.value() * 50)
+        self._apply_stream_budget_quick(val)
+
+    def _apply_stream_budget_quick(self, val: str) -> None:
+        ok, msg = self.cfg.set_stream_budget(val)
+        self._refresh_stream_budget_ui()
+        self._load_f10_into_ui()
+        self._refresh_backup_count()
+        (QMessageBox.information if ok else QMessageBox.warning)(self, "显存流式预算已更新", msg)
+
+    def _refresh_trainer_ui(self) -> None:
+        larp_dir = self.state.get("larp_dir", "")
+        if not larp_dir:
+            return
+        st = inspect_trainer_status(larp_dir)
+        text, color = st.summary_badge
+        self.trainer_badge.set_status(text, color)
+
+        idx_k = self.menyoo_key_cb.findText(st.menyoo_open_key)
+        if idx_k >= 0:
+            self.menyoo_key_cb.setCurrentIndex(idx_k)
+        idx_l = self.menyoo_lang_cb.findText(st.menyoo_lang)
+        if idx_l >= 0:
+            self.menyoo_lang_cb.setCurrentIndex(idx_l)
+
+        if st.has_worldsmith_backup:
+            self.btn_switch_ws.setEnabled(True)
+            self.btn_switch_ws.setText("🔄 切回 WorldSmith（本地秒切）")
+        elif st.has_worldsmith:
+            self.btn_switch_ws.setEnabled(False)
+            self.btn_switch_ws.setText("✓ 当前已是 WorldSmith")
+        else:
+            self.btn_switch_ws.setEnabled(False)
+            self.btn_switch_ws.setText("🔄 切回 WorldSmith（无本地备份）")
+
+        if st.has_menyoo_backup and not st.has_menyoo:
+            self.btn_install_menyoo.setText("⚡ 恢复/更新 Menyoo DX12")
+        else:
+            self.btn_install_menyoo.setText("⬇ 一键下载/换装 Menyoo DX12")
+
+    def _save_menyoo_cfg(self) -> None:
+        ok, msg = configure_menyoo_ini(
+            self.state.get("larp_dir", ""),
+            open_key_name=self.menyoo_key_cb.currentText(),
+            language=self.menyoo_lang_cb.currentText(),
+        )
+        self._refresh_trainer_ui()
+        self.log_message(f"[修改器配置] {msg}")
+        (QMessageBox.information if ok else QMessageBox.warning)(self, "Menyoo 配置", msg)
+
+    def _install_menyoo_github(self) -> None:
+        if self._menyoo_worker and self._menyoo_worker.isRunning():
+            return
+        if self._is_larp_running():
+            QMessageBox.warning(self, "请先关闭游戏", "检测到 larp.exe 正在运行，请先退出游戏后再更换修改器。")
+            return
+        larp_dir = self.state.get("larp_dir", "")
+        st = inspect_trainer_status(larp_dir)
+        # If local Menyoo backup exists and not installed, offer instant restore vs fresh GitHub download
+        if st.has_menyoo_backup and not st.has_menyoo:
+            ans = QMessageBox.question(
+                self,
+                "检测到本地 Menyoo 备份",
+                "检测到本地已有 Menyoo 备份，是否直接秒切恢复？\n选【Yes】本地秒恢复，选【No】从 GitHub 下载最新版。",
+            )
+            if ans == QMessageBox.Yes:
+                ok, msg = switch_to_menyoo_from_backup(
+                    larp_dir,
+                    open_key_name=self.menyoo_key_cb.currentText(),
+                    language=self.menyoo_lang_cb.currentText(),
+                )
+                self._refresh_trainer_ui()
+                self.log_message(f"[修改器切换] {msg}")
+                (QMessageBox.information if ok else QMessageBox.warning)(self, "修改器切换", msg)
+                return
+
+        self.btn_install_menyoo.setEnabled(False)
+        self.btn_switch_ws.setEnabled(False)
+        self.btn_import_menyoo.setEnabled(False)
+        self.trainer_bar.setVisible(True)
+        self.trainer_bar.setRange(0, 0)
+        self.trainer_info_lbl.setText("正在连接 GitHub 获取最新版 Menyoo DX12（joeplenty/menyoo-dx12）...")
+
+        self._menyoo_worker = MenyooInstallWorker(
+            larp_dir,
+            open_key=self.menyoo_key_cb.currentText(),
+            language=self.menyoo_lang_cb.currentText(),
+        )
+        self._menyoo_worker.progress.connect(self._on_menyoo_progress)
+        self._menyoo_worker.done.connect(self._on_menyoo_done)
+        self._menyoo_worker.start()
+
+    def _on_menyoo_progress(self, dl: int, total: int, speed: float, msg: str) -> None:
+        if total > 0:
+            self.trainer_bar.setRange(0, 100)
+            pct = int((dl / total) * 100)
+            self.trainer_bar.setValue(pct)
+            self.trainer_info_lbl.setText(f"{msg} {dl / 1048576:.1f}/{total / 1048576:.1f} MB ({pct}%) · {speed:.2f} MB/s")
+        else:
+            self.trainer_bar.setRange(0, 0)
+            self.trainer_info_lbl.setText(msg)
+
+    def _on_menyoo_done(self, ok: bool, msg: str) -> None:
+        self.btn_install_menyoo.setEnabled(True)
+        self.btn_import_menyoo.setEnabled(True)
+        self.trainer_bar.setRange(0, 100)
+        self.trainer_bar.setValue(100 if ok else 0)
+        self._refresh_trainer_ui()
+        self.trainer_info_lbl.setText(msg.splitlines()[0])
+        self.log_message(f"[修改器换装] {msg.splitlines()[0]}")
+        (QMessageBox.information if ok else QMessageBox.warning)(
+            self, "Menyoo 换装完成" if ok else "Menyoo 换装失败", msg
+        )
+
+    def _import_menyoo_zip(self) -> None:
+        if self._is_larp_running():
+            QMessageBox.warning(self, "请先关闭游戏", "检测到 larp.exe 正在运行，请先退出游戏后再导入修改器。")
+            return
+        fpath, _ = QFileDialog.getOpenFileName(
+            self, "选择 Menyoo DX12 官方发行版 ZIP 压缩包", "", "ZIP 压缩包 (*.zip)"
+        )
+        if not fpath:
+            return
+        ok, msg = install_menyoo_from_zip(
+            self.state.get("larp_dir", ""),
+            fpath,
+            open_key_name=self.menyoo_key_cb.currentText(),
+            language=self.menyoo_lang_cb.currentText(),
+        )
+        self._refresh_trainer_ui()
+        self.log_message(f"[本地导入修改器] {msg.splitlines()[0]}")
+        (QMessageBox.information if ok else QMessageBox.warning)(self, "本地导入修改器", msg)
+
+    def _switch_to_worldsmith(self) -> None:
+        if self._is_larp_running():
+            QMessageBox.warning(self, "请先关闭游戏", "检测到 larp.exe 正在运行，请先退出游戏后再切换修改器。")
+            return
+        ok, msg = switch_to_worldsmith(self.state.get("larp_dir", ""))
+        self._refresh_trainer_ui()
+        self.log_message(f"[修改器切换] {msg}")
+        (QMessageBox.information if ok else QMessageBox.warning)(self, "切换修改器", msg)
+
+    def _disable_trainers(self) -> None:
+        if self._is_larp_running():
+            QMessageBox.warning(self, "请先关闭游戏", "检测到 larp.exe 正在运行，请先退出游戏后再停用修改器。")
+            return
+        if QMessageBox.question(self, "确认停用修改器", "将把当前修改器移至 backup 目录安全备份（不删除任何存档），是否继续？") != QMessageBox.Yes:
+            return
+        ok, msg = disable_all_trainers(self.state.get("larp_dir", ""))
+        self._refresh_trainer_ui()
+        self.log_message(f"[停用修改器] {msg}")
+        (QMessageBox.information if ok else QMessageBox.warning)(self, "修改器状态", msg)
+
     # ── Toolbox & Game Launcher ─────────────────────────────────────────────
+    def _run_texture_repair(self, ultra_mode: bool = False) -> None:
+        vram_mib = self.hw.vram_total_mib or 8192
+        mode_txt = "大显存高清拉满 (5800 MB)" if ultra_mode else f"按当前显存 ({vram_mib} MiB) 智能适配"
+        if (
+            QMessageBox.question(
+                self,
+                "确认修复地形与材质模糊",
+                f"将先自动备份当前全部配置，然后按【{mode_txt}】写入地形/材质清晰度优化参数"
+                "（解除默认低流式预算限制 + 负值 Mip 偏置 + 加速贴图流送）。是否立即执行？",
+            )
+            != QMessageBox.Yes
+        ):
+            return
+        ok, msg = self.cfg.repair_terrain_textures(vram_total_mib=vram_mib, ultra_mode=ultra_mode)
+        self._sync_all_views()
+        self.tex_fix_badge.set_status("✓ 已应用修复", "green")
+        (QMessageBox.information if ok else QMessageBox.warning)(self, "地形与材质修复完成", msg)
+
     def _clear_shader_cache(self) -> None:
         inc_larp = self.chk_clear_larp_pipe.isChecked()
         warn = "将清理 Windows DirectX 与 NVIDIA 驱动着色器缓存"

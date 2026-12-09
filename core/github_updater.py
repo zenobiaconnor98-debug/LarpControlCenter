@@ -11,8 +11,10 @@ Handles:
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import shutil
+import stat
 import tempfile
 import time
 import zipfile
@@ -133,22 +135,62 @@ def _extract_sha256_map(body: str) -> dict[str, str]:
     return mapping
 
 
+def _parse_release_item(item: dict) -> ReleaseInfo | None:
+    tag = item.get("tag_name", "")
+    is_pre = bool(item.get("prerelease", False))
+    if item.get("draft", False):
+        return None
+    # Filter Windows NVIDIA releases (exclude linux / amd specific tags)
+    if "-linux" in tag.lower() or "-amd" in tag.lower():
+        return None
+
+    full_a: ReleaseAsset | None = None
+    upd_a: ReleaseAsset | None = None
+    for asset in item.get("assets", []):
+        aname = asset.get("name", "")
+        low = aname.lower()
+        if not low.endswith(".zip") or "linux" in low or "amd" in low:
+            continue
+        ra = ReleaseAsset(
+            name=aname,
+            download_url=asset.get("browser_download_url", ""),
+            size_bytes=int(asset.get("size", 0)),
+        )
+        if "update" in low:
+            upd_a = ra
+        elif "full" in low or full_a is None:
+            full_a = ra
+
+    if not (full_a or upd_a):
+        return None
+    return ReleaseInfo(
+        tag_name=tag,
+        name=item.get("name", tag),
+        prerelease=is_pre,
+        published_at=item.get("published_at", ""),
+        body=item.get("body", ""),
+        full_asset=full_a,
+        update_asset=upd_a,
+        expected_sha256=_extract_sha256_map(item.get("body", "")),
+    )
+
+
 def fetch_latest_releases(
     repo: str = DEFAULT_GITHUB_REPO,
     include_prerelease: bool = False,
-    timeout: int = 15,
+    timeout: int = 18,
 ) -> list[ReleaseInfo]:
     repo_clean = repo.strip().strip("/")
     if not re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", repo_clean):
         raise ValueError("GitHub 仓库格式错误，应为 owner/repo（例如 larpcity/larp）。")
 
-    url = GITHUB_API_TEMPLATE.format(repo=repo_clean) + "?per_page=10"
+    url = GITHUB_API_TEMPLATE.format(repo=repo_clean) + "?per_page=40"
+    headers = {
+        "User-Agent": "LarpControlCenter/1.1",
+        "Accept": "application/vnd.github+json",
+    }
     try:
-        resp = requests.get(
-            url,
-            headers={"User-Agent": "LarpControlCenter/1.0"},
-            timeout=timeout,
-        )
+        resp = requests.get(url, headers=headers, timeout=timeout)
         resp.raise_for_status()
     except requests.Timeout as exc:
         raise RuntimeError(
@@ -157,47 +199,28 @@ def fetch_latest_releases(
     except requests.RequestException as exc:
         raise RuntimeError(f"请求 GitHub Releases 失败：{exc}") from exc
 
-    releases: list[ReleaseInfo] = []
+    all_parsed: list[ReleaseInfo] = []
     for item in resp.json():
-        tag = item.get("tag_name", "")
-        is_pre = bool(item.get("prerelease", False))
-        # Filter Windows NVIDIA releases (exclude linux / amd specific tags)
-        if "-linux" in tag.lower() or "-amd" in tag.lower():
-            continue
-        if is_pre and not include_prerelease:
-            continue
+        ri = _parse_release_item(item)
+        if ri is not None:
+            all_parsed.append(ri)
 
-        full_a: ReleaseAsset | None = None
-        upd_a: ReleaseAsset | None = None
-        for asset in item.get("assets", []):
-            aname = asset.get("name", "")
-            low = aname.lower()
-            if not low.endswith(".zip") or "linux" in low or "amd" in low:
-                continue
-            ra = ReleaseAsset(
-                name=aname,
-                download_url=asset.get("browser_download_url", ""),
-                size_bytes=int(asset.get("size", 0)),
-            )
-            if "update" in low:
-                upd_a = ra
-            elif "full" in low or full_a is None:
-                full_a = ra
+    if include_prerelease:
+        return all_parsed
 
-        if full_a or upd_a:
-            releases.append(
-                ReleaseInfo(
-                    tag_name=tag,
-                    name=item.get("name", tag),
-                    prerelease=is_pre,
-                    published_at=item.get("published_at", ""),
-                    body=item.get("body", ""),
-                    full_asset=full_a,
-                    update_asset=upd_a,
-                    expected_sha256=_extract_sha256_map(item.get("body", "")),
-                )
-            )
-    return releases
+    stable = [r for r in all_parsed if not r.prerelease]
+    if not stable:
+        # Fallback to /releases/latest in case >40 prereleases pushed stable off page 1
+        try:
+            latest_url = GITHUB_API_TEMPLATE.format(repo=repo_clean) + "/latest"
+            r2 = requests.get(latest_url, headers=headers, timeout=timeout)
+            if r2.status_code == 200:
+                ri2 = _parse_release_item(r2.json())
+                if ri2 is not None:
+                    stable.append(ri2)
+        except requests.RequestException:
+            pass
+    return stable
 
 
 def download_asset(
@@ -324,14 +347,17 @@ def apply_hot_update(
                     src_root = cand.parent.parent
                     break
 
-        # Never overwrite personal user files during update
+        # Never overwrite personal user files or our own control center during update
         protected_rel = {
             "options.ini",
             "controls.ini",
             "game-dir.txt",
+            "app_state.json",
+            "larpcontrolcenter.exe",
         }
         protected_dirs = {"data", "cache", "logs", "mods", "backup"}
 
+        updated_files = 0
         for item in src_root.rglob("*"):
             rel = item.relative_to(src_root)
             if rel.parts[0].lower() in protected_dirs:
@@ -343,8 +369,24 @@ def apply_hot_update(
                 dst.mkdir(parents=True, exist_ok=True)
             else:
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(item, dst)
+                if dst.exists():
+                    try:
+                        os.chmod(dst, stat.S_IWRITE | stat.S_IREAD)
+                    except OSError:
+                        pass
+                try:
+                    shutil.copy2(item, dst)
+                    updated_files += 1
+                except PermissionError as exc:
+                    return (
+                        False,
+                        f"文件被占用无法覆盖：{dst}\n请先彻底关闭 larp.exe 或杀毒软件拦截后重试（{exc}）。",
+                    )
 
-        return True, f"已成功热更新至 {release.tag_name}，并完整保留了存档、日志与个人配置。"
+        new_ver = parse_local_larp_version(root)
+        return (
+            True,
+            f"已成功热更新至 {release.tag_name}（本地识别版本：{new_ver}，共更新 {updated_files} 个程序文件），并完整保留了存档、Mods、日志与个人配置。",
+        )
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

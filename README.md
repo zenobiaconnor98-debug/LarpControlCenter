@@ -12,8 +12,15 @@
 不会用代码的用户请直接前往发行版页面下载单文件启动程序：
 
 1. 打开 **[Releases 最新发行版页面](https://github.com/zenobiaconnor98-debug/LarpControlCenter/releases/latest)**；
-2. 下载 **`LarpControlCenter.exe`**（单文件绿色版，或下载 `LarpControlCenter-v1.0.0-win64.zip` 解压）；
+2. 下载 **`LarpControlCenter.exe`**（单文件绿色版，或下载 `LarpControlCenter-v1.2.0-win64.zip` 解压）；
 3. **直接双击 `LarpControlCenter.exe`** 即可打开图形界面（推荐放入你的 LARP 目录中，首次打开会自动识别路径；若放在其他位置，按向导选择一次目录或一键从 GitHub 自动下载部署即可）。
+
+### 🆕 v1.2.0 重点更新与修复
+- **彻底修复「强制开启 DLSS 补帧 / 超分没效果」问题**：改为双通道同时写入 `settings.ini`（自动补全 `[picture]` 分区头）与 `bin/launch.ps1` 最高优先级环境变量，支持 **RTX 20/30（Streamline + MFGUnlocker）与 RTX 40/50（原生 DLSS 补帧）**，实测校验 DLL 与 HAGS 状态并新增 **一键导入补帧/DLSS 组件**。
+- **修复「GitHub 一键热更新 Larp」不起效问题**：进入页面自动查版本、扩大分页拉取至 40 条并新增 **目标版本下拉框**（支持自由升降级稳定版或预发布版），按钮随时可点，更新时严格保留存档、Mods 与个人配置。
+- **新增「🎨 地形与材质模糊一键修复」**：专治 8GB 显卡默认流式池压得太低导致的地面贴图发糊（负值 Mip 锐化 `texture_level_bias = -1` + 全精度流式 + 8GB 防爆平衡）。
+- **首页新增「💾 显存流式预算 `stream_budget` 可视化滑块与作用说明」**：含 `1800 ~ 6200 MB` 滑块、5 档显存快捷按钮与通俗防爆指南。
+- **工具箱新增「🎮 游戏修改器一键换装（Menyoo DX12 / WorldSmith）」**：支持一键从 GitHub 下载换装最新版 Menyoo DX12（`mods\MenyooDX12.dll` 兼容模式，预配简体中文 + `F8` 热键），自动备份旧修改器支持本地秒切。
 
 ---
 
@@ -59,8 +66,9 @@ LarpControlCenter/
 │   ├── app_state.py         # 本地持久化状态管理（兼容源码与 EXE）
 │   ├── hardware_monitor.py  # nvidia-smi / BAR1 / HAGS / GPT / 后台显存进程监控
 │   ├── log_analyzer.py      # 游玩日志门禁校验、显存与瓶颈诊断及推荐方案生成
-│   ├── config_manager.py    # 配置文件安全读写、自动备份与还原引擎
-│   └── github_updater.py    # GitHub Releases 版本检查、校验与热更新引擎
+│   ├── config_manager.py    # 配置文件安全读写、自动备份、地形修复与 DLSS 强制控制
+│   ├── github_updater.py    # GitHub Releases 版本检查、多版本选择、校验与热更新引擎
+│   └── trainer_manager.py   # Menyoo DX12 / WorldSmith 修改器一键下载、备份与秒切引擎
 └── ui/
     ├── theme.py             # 现代暗黑风 QSS + Qt6 Fusion 暗黑调色板 + DWM 深色标题栏
     ├── widgets.py           # StatusBadge / MetricCard / SegmentedControl / ToggleSwitch / 日志终端
