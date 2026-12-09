@@ -70,7 +70,11 @@ from core.trainer_manager import (
     configure_menyoo_ini,
     disable_all_trainers,
     download_and_install_menyoo,
+    has_bundled_menyoo,
+    has_bundled_worldsmith,
     inspect_trainer_status,
+    install_bundled_menyoo,
+    install_bundled_worldsmith,
     install_menyoo_from_zip,
     switch_to_menyoo_from_backup,
     switch_to_worldsmith,
@@ -474,8 +478,8 @@ class MainWindow(QMainWindow):
         sb_quick_row = QHBoxLayout()
         for label, val in [
             ("自动 (default)", "default"),
-            ("6GB 卡 (2200)", "2200"),
-            ("8GB 黄金值 (2650)", "2650"),
+            ("6GB 卡 (2000)", "2000"),
+            ("8GB 黄金值 (2300)", "2300"),
             ("12GB 卡 (4200)", "4200"),
             ("16GB+ 拉满 (5800)", "5800"),
         ]:
@@ -1127,28 +1131,34 @@ class MainWindow(QMainWindow):
         trl.addLayout(tr_cfg_row)
 
         tr_btn_row = QHBoxLayout()
-        self.btn_install_menyoo = QPushButton("⬇ 一键下载/换装 Menyoo DX12")
+        self.btn_install_menyoo = QPushButton("⚡ 一键换装 Menyoo DX12（内置免下载）")
         self.btn_install_menyoo.setProperty("class", "PrimaryBtn")
         self.btn_install_menyoo.setCursor(Qt.PointingHandCursor)
-        self.btn_install_menyoo.clicked.connect(self._install_menyoo_github)
+        self.btn_install_menyoo.clicked.connect(self._install_menyoo_offline)
 
-        self.btn_switch_ws = QPushButton("🔄 切回 WorldSmith")
+        self.btn_switch_ws = QPushButton("🔄 一键换装 WorldSmith（内置免下载）")
         self.btn_switch_ws.setProperty("class", "SecondaryBtn")
         self.btn_switch_ws.setCursor(Qt.PointingHandCursor)
         self.btn_switch_ws.clicked.connect(self._switch_to_worldsmith)
 
-        self.btn_import_menyoo = QPushButton("📦 本地导入 ZIP")
+        self.btn_online_menyoo = QPushButton("🌐 在线更新 Menyoo")
+        self.btn_online_menyoo.setProperty("class", "SecondaryBtn")
+        self.btn_online_menyoo.setCursor(Qt.PointingHandCursor)
+        self.btn_online_menyoo.clicked.connect(self._install_menyoo_github)
+
+        self.btn_import_menyoo = QPushButton("📦 本地导入")
         self.btn_import_menyoo.setProperty("class", "SecondaryBtn")
         self.btn_import_menyoo.setCursor(Qt.PointingHandCursor)
         self.btn_import_menyoo.clicked.connect(self._import_menyoo_zip)
 
-        self.btn_disable_trainer = QPushButton("停用/备份修改器")
+        self.btn_disable_trainer = QPushButton("停用/备份")
         self.btn_disable_trainer.setProperty("class", "DangerBtn")
         self.btn_disable_trainer.setCursor(Qt.PointingHandCursor)
         self.btn_disable_trainer.clicked.connect(self._disable_trainers)
 
         tr_btn_row.addWidget(self.btn_install_menyoo)
         tr_btn_row.addWidget(self.btn_switch_ws)
+        tr_btn_row.addWidget(self.btn_online_menyoo)
         tr_btn_row.addWidget(self.btn_import_menyoo)
         tr_btn_row.addWidget(self.btn_disable_trainer)
         tr_btn_row.addStretch()
@@ -1350,27 +1360,33 @@ class MainWindow(QMainWindow):
             self.clean_bg_btn.setEnabled(False)
         self.bg_apps_lbl.setText("\n".join(lines))
 
-        # DLSS FG Card eligibility (RTX 20/30 via Streamline+MFGUnlocker, RTX 40/50 Native)
+        # DLSS FG Card eligibility (RTX 20/30 via bundled Streamline+MFGUnlocker, RTX 40/50 Native)
         ok_dll, missing = self.cfg.check_mfg_components()
         ok_dlss, _ = self.cfg.check_dlss_upscaler_dll()
+        has_pack = self.cfg.has_bundled_dlss_pack()
         if snap.is_rtx_40_or_50:
             self.rtx30_fg_switch.setEnabled(True)
             self.home_force_dlss_fg_btn.setEnabled(True)
             self.rtx30_fg_action_btn.setEnabled(True)
-            dlss_txt = "✓ nvngx_dlss.dll 就绪" if ok_dlss else "⚠ 缺少 bin\\dlss\\nvngx_dlss.dll"
+            dlss_txt = "✓ nvngx_dlss.dll 就绪" if ok_dlss else ("✓ 已内置 DLSS 库（开启自动释放）" if has_pack else "⚠ 缺少 bin\\dlss\\nvngx_dlss.dll")
             self.rtx30_status_lbl.setText(f"已识别 RTX 40/50 系显卡 ({snap.gpu_name}) · 支持原生 DLSS 补帧 · {dlss_txt}")
             self.home_dlss_desc.setText(
-                f"已识别 {snap.gpu_name}（支持原生 DLSS 2x 帧生成，无需 MFGUnlocker）· {dlss_txt} · 双通道写入 settings.ini 与 launch.ps1 确保生效。"
+                f"已识别 {snap.gpu_name}（支持原生 DLSS 2x 帧生成，无需 MFGUnlocker）· {dlss_txt} · 开启后自动配置且保留 F10 实时可调。"
             )
         elif snap.is_rtx_30_series or snap.is_rtx_20_series:
             self.rtx30_fg_switch.setEnabled(True)
             self.home_force_dlss_fg_btn.setEnabled(True)
             self.rtx30_fg_action_btn.setEnabled(True)
             hags_txt = "HAGS 已开" if snap.hags_enabled else "⚠ HAGS 未开启"
-            comp_txt = f"✓ 补帧组件完整 · {hags_txt}" if ok_dll else f"❌ 缺少补帧组件（点【导入补帧/DLSS 组件】补齐）：{len(missing)} 项"
+            if ok_dll:
+                comp_txt = f"✓ 补帧组件完整 · {hags_txt}"
+            elif has_pack:
+                comp_txt = f"✓ 已内置全套离线补帧 DLL（点开启自动释放，免下载） · {hags_txt}"
+            else:
+                comp_txt = f"❌ 缺少补帧组件（点【导入补帧/DLSS 组件】补齐）：{len(missing)} 项"
             self.rtx30_status_lbl.setText(f"已识别 {snap.gpu_name} · {comp_txt}")
             self.home_dlss_desc.setText(
-                f"RTX 20/30 系需配合 Streamline + MFGUnlocker + HAGS 使用（官方 Larp 原包默认不带这些 DLL）。当前状态：{comp_txt}"
+                f"本启动器已内置 MFGUnlocker + Streamline + nvngx_dlssg 全套组件，点开启自动离线释放到 Larp 目录并配置好！当前状态：{comp_txt}"
             )
         else:
             self.rtx30_fg_switch.setEnabled(False)
@@ -1953,20 +1969,42 @@ class MainWindow(QMainWindow):
         if idx_l >= 0:
             self.menyoo_lang_cb.setCurrentIndex(idx_l)
 
-        if st.has_worldsmith_backup:
-            self.btn_switch_ws.setEnabled(True)
-            self.btn_switch_ws.setText("🔄 切回 WorldSmith（本地秒切）")
-        elif st.has_worldsmith:
+        if st.has_worldsmith:
             self.btn_switch_ws.setEnabled(False)
             self.btn_switch_ws.setText("✓ 当前已是 WorldSmith")
+        elif st.has_worldsmith_backup or has_bundled_worldsmith():
+            self.btn_switch_ws.setEnabled(True)
+            self.btn_switch_ws.setText("🔄 一键换装 WorldSmith（内置免下载）")
         else:
             self.btn_switch_ws.setEnabled(False)
-            self.btn_switch_ws.setText("🔄 切回 WorldSmith（无本地备份）")
+            self.btn_switch_ws.setText("🔄 切回 WorldSmith（无本地包）")
 
-        if st.has_menyoo_backup and not st.has_menyoo:
-            self.btn_install_menyoo.setText("⚡ 恢复/更新 Menyoo DX12")
+        if has_bundled_menyoo():
+            self.btn_install_menyoo.setText(
+                "⚡ 重装/修复 Menyoo DX12（内置免下载）" if st.has_menyoo else "⚡ 一键换装 Menyoo DX12（内置免下载）"
+            )
         else:
             self.btn_install_menyoo.setText("⬇ 一键下载/换装 Menyoo DX12")
+
+    def _install_menyoo_offline(self) -> None:
+        if self._is_larp_running():
+            QMessageBox.warning(self, "请先关闭游戏", "检测到 larp.exe 正在运行，请先退出游戏后再换装修改器。")
+            return
+        larp_dir = self.state.get("larp_dir", "")
+        if not has_bundled_menyoo():
+            self._install_menyoo_github()
+            return
+        ok, msg = install_bundled_menyoo(
+            larp_dir,
+            open_key_name=self.menyoo_key_cb.currentText(),
+            language=self.menyoo_lang_cb.currentText(),
+        )
+        self._refresh_trainer_ui()
+        self.trainer_info_lbl.setText(msg.splitlines()[0])
+        self.log_message(f"[内置修改器] {msg.splitlines()[0]}")
+        (QMessageBox.information if ok else QMessageBox.warning)(
+            self, "Menyoo 离线换装完成" if ok else "Menyoo 换装失败", msg
+        )
 
     def _save_menyoo_cfg(self) -> None:
         ok, msg = configure_menyoo_ini(
@@ -2065,8 +2103,9 @@ class MainWindow(QMainWindow):
         if self._is_larp_running():
             QMessageBox.warning(self, "请先关闭游戏", "检测到 larp.exe 正在运行，请先退出游戏后再切换修改器。")
             return
-        ok, msg = switch_to_worldsmith(self.state.get("larp_dir", ""))
+        ok, msg = install_bundled_worldsmith(self.state.get("larp_dir", ""))
         self._refresh_trainer_ui()
+        self.trainer_info_lbl.setText(msg.splitlines()[0])
         self.log_message(f"[修改器切换] {msg}")
         (QMessageBox.information if ok else QMessageBox.warning)(self, "切换修改器", msg)
 

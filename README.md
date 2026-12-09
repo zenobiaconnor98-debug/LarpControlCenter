@@ -12,10 +12,15 @@
 不会用代码的用户请直接前往发行版页面下载单文件启动程序：
 
 1. 打开 **[Releases 最新发行版页面](https://github.com/zenobiaconnor98-debug/LarpControlCenter/releases/latest)**；
-2. 下载 **`LarpControlCenter.exe`**（单文件绿色版，或下载 `LarpControlCenter-v1.2.0-win64.zip` 解压）；
+2. 下载 **`LarpControlCenter.exe`**（`v1.3.0` 单文件全内置离线版，已内置全套 DLSS + RTX 20/30 补帧 DLL 与 Menyoo DX12 / WorldSmith 修改器，无需再单独下载）；
 3. **直接双击 `LarpControlCenter.exe`** 即可打开图形界面（推荐放入你的 LARP 目录中，首次打开会自动识别路径；若放在其他位置，按向导选择一次目录或一键从 GitHub 自动下载部署即可）。
 
-### 🆕 v1.2.0 重点更新与修复
+### 🆕 v1.3.0 离线全内置版更新说明
+- **全套 DLSS + RTX 20/30 补帧组件全部内置进启动器（彻底解决别人开 DLSS 没效果）**：内置 `MFGUnlocker.dll` + 6 个 `Streamline (sl.*.dll)` + `nvngx_dlssg.dll` + `nvngx_dlss.dll` + `RTX40MFG-UI.ini`，点击【强制开启 DLSS 补帧】或【强制开启 DLSS 超分】自动离线释放到 Larp 目录，**同时保留游戏内 F10 实时可调**。
+- **内置双修改器免下载一键换装**：直接内置 **Menyoo DX12 v3.3.8**（含简体中文 + 813 张载具/武器预览卡 + `F8` 防冲突热键）与 **WorldSmith**，点一下秒装/秒切，无需翻墙下载。
+- **优化 8GB 显卡防爆显存参数**：将 8GB 显卡材质修复与快捷预算黄金值调至 `2300 MB`（配合 `texture_level_bias = -1` 锐化地面且高速开车不掉个位数帧）。
+
+### 历史更新：v1.2.0
 - **彻底修复「强制开启 DLSS 补帧 / 超分没效果」问题**：改为双通道同时写入 `settings.ini`（自动补全 `[picture]` 分区头）与 `bin/launch.ps1` 最高优先级环境变量，支持 **RTX 20/30（Streamline + MFGUnlocker）与 RTX 40/50（原生 DLSS 补帧）**，实测校验 DLL 与 HAGS 状态并新增 **一键导入补帧/DLSS 组件**。
 - **修复「GitHub 一键热更新 Larp」不起效问题**：进入页面自动查版本、扩大分页拉取至 40 条并新增 **目标版本下拉框**（支持自由升降级稳定版或预发布版），按钮随时可点，更新时严格保留存档、Mods 与个人配置。
 - **新增「🎨 地形与材质模糊一键修复」**：专治 8GB 显卡默认流式池压得太低导致的地面贴图发糊（负值 Mip 锐化 `texture_level_bias = -1` + 全精度流式 + 8GB 防爆平衡）。

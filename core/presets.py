@@ -5,10 +5,25 @@ Author: lfeit
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
 APP_NAME = "Larp Control Center"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 APP_AUTHOR = "lfeit"
 TITLE_ID = "7952987A"
+
+
+def get_bundled_asset(filename: str) -> Path | None:
+    """Locate an offline bundled ZIP inside PyInstaller _MEIPASS or source bundled_assets/."""
+    candidates: list[Path] = []
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        candidates.append(Path(sys._MEIPASS) / "bundled_assets" / filename)
+    candidates.append(Path(__file__).resolve().parent.parent / "bundled_assets" / filename)
+    for c in candidates:
+        if c.exists() and c.is_file():
+            return c
+    return None
 
 DEFAULT_GITHUB_REPO = "larpcity/larp"
 GITHUB_API_TEMPLATE = "https://api.github.com/repos/{repo}/releases"

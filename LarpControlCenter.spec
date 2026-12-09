@@ -1,11 +1,19 @@
 # -*- mode: python ; coding: utf-8 -*-
 
 
+import os
+
+_datas = [('assets/app.ico', 'assets'), ('assets/app.png', 'assets')]
+if os.path.isdir('bundled_assets'):
+    for _f in os.listdir('bundled_assets'):
+        if _f.lower().endswith('.zip'):
+            _datas.append((os.path.join('bundled_assets', _f), 'bundled_assets'))
+
 a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[],
-    datas=[('assets/app.ico', 'assets'), ('assets/app.png', 'assets')],
+    datas=_datas,
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

@@ -22,6 +22,8 @@ from typing import Callable
 
 import requests
 
+from core.presets import get_bundled_asset
+
 MENYOO_REPO = "joeplenty/menyoo-dx12"
 MENYOO_API_LATEST = f"https://api.github.com/repos/{MENYOO_REPO}/releases/latest"
 
@@ -368,6 +370,63 @@ def switch_to_menyoo_from_backup(
         return True, f"已从本地备份 {src.name} 秒切回 Menyoo DX12（热键 {open_key_name} · {language}）。"
     except PermissionError as exc:
         return False, f"文件被占用，请先关闭游戏再切换修改器：{exc}"
+
+
+def has_bundled_menyoo() -> bool:
+    return get_bundled_asset("trainer_menyoo.zip") is not None
+
+
+def has_bundled_worldsmith() -> bool:
+    return get_bundled_asset("trainer_worldsmith.zip") is not None
+
+
+def install_bundled_menyoo(
+    larp_dir: str | Path,
+    open_key_name: str = "F8",
+    language: str = "zh-CN",
+    keep_worldsmith: bool = False,
+) -> tuple[bool, str]:
+    """Instant 1-click offline installation of built-in Menyoo DX12 v3.3.8."""
+    pack = get_bundled_asset("trainer_menyoo.zip")
+    if not pack:
+        return False, "当前启动器未内置 Menyoo 离线包，请使用在线下载或本地导入。"
+    ok, msg = install_menyoo_from_zip(
+        larp_dir,
+        pack,
+        open_key_name=open_key_name,
+        language=language,
+        keep_worldsmith=keep_worldsmith,
+    )
+    if ok:
+        msg = "[内置离线包 v3.3.8 · 免下载] " + msg
+    return ok, msg
+
+
+def install_bundled_worldsmith(larp_dir: str | Path) -> tuple[bool, str]:
+    """Instant 1-click offline installation/switch to built-in WorldSmith trainer."""
+    root = Path(larp_dir)
+    # Prefer user's own backed-up WorldSmith first if present (keeps personal settings!)
+    st = inspect_trainer_status(root)
+    if st.has_worldsmith_backup and st.latest_worldsmith_backup:
+        return switch_to_worldsmith(root)
+
+    pack = get_bundled_asset("trainer_worldsmith.zip")
+    if not pack:
+        return False, "未找到 WorldSmith 备份或内置离线包。"
+    try:
+        _backup_menyoo(root)
+        mods = root / "mods"
+        mods.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(pack, "r") as zf:
+            zf.extractall(mods)
+        for f in (mods / "worldsmith.dll", mods / "worldsmith" / "settings.txt"):
+            if f.exists():
+                _clear_zone_identifier(f)
+        return True, "[内置离线包 · 免下载] 已安全备份 Menyoo，并一键换装 WorldSmith 中文修改器（进游戏按 F8 呼出）。"
+    except PermissionError as exc:
+        return False, f"文件被占用无法写入，请先关闭游戏后重试：{exc}"
+    except Exception as exc:
+        return False, f"部署内置 WorldSmith 失败：{exc}"
 
 
 def disable_all_trainers(larp_dir: str | Path) -> tuple[bool, str]:

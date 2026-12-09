@@ -22,7 +22,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from core.presets import GRAPHICS_PRESETS, TITLE_ID
+from core.presets import GRAPHICS_PRESETS, TITLE_ID, get_bundled_asset
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
@@ -383,11 +383,49 @@ class ConfigManager:
         mfg_dll = self.larp_dir / "bin" / "mfg" / "MFGUnlocker.dll"
         if not mfg_dll.exists():
             missing.append(r"bin\mfg\MFGUnlocker.dll")
+        dlssg_dll = self.larp_dir / "bin" / "dlss" / "nvngx_dlssg.dll"
+        if not dlssg_dll.exists():
+            missing.append(r"bin\dlss\nvngx_dlssg.dll")
         sl_dir = self.larp_dir / "bin" / "streamline"
         for f in ("sl.interposer.dll", "sl.common.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll"):
             if not (sl_dir / f).exists():
                 missing.append(f"bin\\streamline\\{f}")
         return len(missing) == 0, missing
+
+    @staticmethod
+    def has_bundled_dlss_pack() -> bool:
+        return get_bundled_asset("dlss_fg_pack.zip") is not None
+
+    def deploy_bundled_dlss_pack(self, include_upscaler_if_missing: bool = True) -> tuple[bool, list[str]]:
+        """Auto-extract built-in offline MFGUnlocker + Streamline + nvngx_dlssg/nvngx_dlss into <LarpDir>/bin/."""
+        pack = get_bundled_asset("dlss_fg_pack.zip")
+        if not pack:
+            return False, []
+        deployed: list[str] = []
+        with zipfile.ZipFile(pack, "r") as zf:
+            for member in zf.namelist():
+                if member.endswith("/"):
+                    continue
+                low = member.lower()
+                dst = self.larp_dir / Path(member)
+                # Don't unnecessarily overwrite existing 56MB nvngx_dlss.dll if already present
+                if low.endswith("nvngx_dlss.dll") and dst.exists() and dst.stat().st_size > 1_000_000:
+                    continue
+                if low.endswith("nvngx_dlss.dll") and not include_upscaler_if_missing:
+                    continue
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(member, "r") as src_f, open(dst, "wb") as dst_f:
+                    shutil.copyfileobj(src_f, dst_f)
+                ads = str(dst) + ":Zone.Identifier"
+                if os.path.exists(ads):
+                    try:
+                        os.remove(ads)
+                    except OSError:
+                        pass
+                deployed.append(member)
+        if deployed:
+            self._log(f"[内置组件] 已离线自动释放 {len(deployed)} 个 DLSS/补帧核心文件到 Larp 目录。")
+        return True, deployed
 
     def import_mfg_components(self, src_path: str | Path) -> tuple[bool, str]:
         """Import MFGUnlocker.dll & Streamline sl.*.dll from a user-selected ZIP or folder."""
@@ -449,12 +487,21 @@ class ConfigManager:
         preset: str = "K",
         rtx30_dlss_fg_enabled: bool = False,
     ) -> tuple[bool, str]:
-        """Force-lock DLSS Super Resolution via BOTH settings.ini ([picture]) AND launch.ps1 env vars."""
+        """Auto-deploy built-in nvngx_dlss.dll if missing, and enable DLSS Super Resolution (Preset K)."""
         ok_dlss, dlss_info = self.check_dlss_upscaler_dll()
+        deployed_note = ""
+        if not ok_dlss and self.has_bundled_dlss_pack():
+            try:
+                self.deploy_bundled_dlss_pack(include_upscaler_if_missing=True)
+                ok_dlss, dlss_info = self.check_dlss_upscaler_dll()
+                if ok_dlss:
+                    deployed_note = "\n• 已自动从启动器内置包释放 nvngx_dlss.dll（免下载）"
+            except Exception as exc:
+                self._log(f"[内置组件] 释放 nvngx_dlss.dll 失败：{exc}")
         if not ok_dlss:
             return (
                 False,
-                f"未检测到核心超分库 {dlss_info}！\n请先确保您使用的是 Windows NVIDIA 版 Larp 完整包（或通过【导入组件】补齐 nvngx_dlss.dll）。",
+                f"未检测到核心超分库 {dlss_info}！\n请确保使用 Windows NVIDIA 版 Larp 或点击【导入组件】补齐 nvngx_dlss.dll。",
             )
 
         self.create_backup("force-dlss-sr")
@@ -472,23 +519,23 @@ class ConfigManager:
             },
         )
         env = self._preserve_non_mfg_env()
-        env["LARP_UPSCALER"] = "dlss"
-        env["LARP_UPSCALER_SCALE"] = chosen_mode
+        # Keep F10 live-editable: set DLSS Preset K in launch.ps1 without hard-locking F10 upscaler switches
+        env.pop("LARP_UPSCALER", None)
+        env.pop("LARP_UPSCALER_SCALE", None)
         env["LARP_DLSS_PRESET"] = preset
-        env["LARP_REFLEX"] = "boost"
         self._update_launch_ps1_env(
             env,
             priority_above_normal=True,
             enable_mfg_unlocker=rtx30_dlss_fg_enabled,
         )
         msg = (
-            f"已双通道强制锁定 DLSS 超分（同时写入 settings.ini 与 launch.ps1 最高优先级环境变量）：\n"
-            f"• 超分引擎：DLSS（已校验 nvngx_dlss.dll 存在）\n"
+            f"已开启 DLSS 超分（同时保留游戏内 F10 实时可调）：{deployed_note}\n"
+            f"• 超分引擎：DLSS（nvngx_dlss.dll 已就绪）\n"
             f"• 超分档位：{chosen_mode}  |  模型预设：Transformer Preset {preset}\n"
             f"• NVIDIA Reflex：Boost\n\n"
-            f"请通过本启动器（或 series-x.cmd）重启游戏生效，进游戏按 F10 可确认超分已锁定为 DLSS。"
+            f"请通过本启动器（或 series-x.cmd）重启游戏生效，进游戏按 F10 可确认超分已生效为 DLSS。"
         )
-        self._log(f"[DLSS超分] 已强制锁定 LARP_UPSCALER=dlss, scale={chosen_mode}, preset={preset}")
+        self._log(f"[DLSS超分] 已写入 settings.ini (upscaler=dlss, mode={chosen_mode}) + LARP_DLSS_PRESET={preset}")
         return True, msg
 
     def set_rtx30_dlss_fg(
@@ -500,31 +547,40 @@ class ConfigManager:
         self.create_backup("rtx30-dlss-fg")
         env = self._preserve_non_mfg_env()
         if enabled:
+            # Automatically deploy all built-in offline DLSS + Streamline + MFGUnlocker DLLs!
+            deployed_files: list[str] = []
             ok_dlss, dlss_missing = self.check_dlss_upscaler_dll()
+            ok_mfg, missing = self.check_mfg_components()
+            if (not ok_dlss or not ok_mfg) and self.has_bundled_dlss_pack():
+                try:
+                    _, deployed_files = self.deploy_bundled_dlss_pack(include_upscaler_if_missing=True)
+                    ok_dlss, dlss_missing = self.check_dlss_upscaler_dll()
+                    ok_mfg, missing = self.check_mfg_components()
+                except PermissionError as exc:
+                    return False, f"写入内置补帧组件失败（请先关闭正在运行的游戏后重试）：{exc}"
+                except Exception as exc:
+                    return False, f"释放内置补帧组件失败：{exc}"
+
             if not ok_dlss:
                 return (
                     False,
-                    f"开启失败：缺少 DLSS 超分运行库 {dlss_missing}。\n帧生成依赖超分开启，请使用完整 NVIDIA 版 Larp 或先导入 DLSS 组件。",
+                    f"开启失败：缺少 DLSS 超分运行库 {dlss_missing}。\n请点击【导入补帧/DLSS 组件】补齐后再试。",
                 )
 
-            if not is_native_rtx40_plus:
-                ok_mfg, missing = self.check_mfg_components()
-                if not ok_mfg:
-                    msg = (
-                        "开启未生效：检测到您的 Larp 目录缺少 RTX 20/30 系必需的补帧解锁组件！\n"
-                        "（官方 Larp 原始包默认不自带 MFGUnlocker 与 Streamline）\n\n"
-                        "缺少以下文件：\n"
-                        + "\n".join(f"• {m}" for m in missing)
-                        + "\n\n解决方法：点击按钮旁的【导入补帧组件】导入包含 MFGUnlocker.dll 与 sl.*.dll 的压缩包，补齐后再点开启即可生效！"
-                    )
-                    self._log(f"[DLSS补帧] 拦截：缺少组件 {', '.join(missing)}")
-                    return False, msg
+            if not is_native_rtx40_plus and not ok_mfg:
+                msg = (
+                    "开启未生效：检测到缺少 RTX 20/30 系补帧组件：\n"
+                    + "\n".join(f"• {m}" for m in missing)
+                    + "\n\n请使用含内置组件的完整版 LarpControlCenter.exe 或点击【导入补帧/DLSS 组件】补齐。"
+                )
+                self._log(f"[DLSS补帧] 拦截：缺少组件 {', '.join(missing)}")
+                return False, msg
 
-            # Frame generation REQUIRES upscaler = dlss (or fsr); enforce BOTH settings.ini AND launch.ps1 env!
+            # Frame generation REQUIRES upscaler = dlss (or fsr)
             cur_st = self._read_kv(self.settings_path)
             chosen_mode = cur_st.get("upscaler_mode", "default")
             if chosen_mode in ("default", "off", ""):
-                chosen_mode = "balanced"
+                chosen_mode = "performance"
 
             self._write_kv_updates(
                 self.settings_path,
@@ -536,12 +592,10 @@ class ConfigManager:
                     "reflex": "boost",
                 },
             )
-            env["LARP_UPSCALER"] = "dlss"
-            env["LARP_UPSCALER_SCALE"] = chosen_mode
+            # Clear any env locks that would prevent F10 from toggling live, keep MFG/Streamline/Preset K active
+            for k in ("LARP_UPSCALER", "LARP_UPSCALER_SCALE", "LARP_FRAME_GENERATOR", "LARP_FRAME_GENERATION", "LARP_REFLEX"):
+                env.pop(k, None)
             env["LARP_DLSS_PRESET"] = env.get("LARP_DLSS_PRESET", "K") or "K"
-            env["LARP_FRAME_GENERATOR"] = "dlss"
-            env["LARP_FRAME_GENERATION"] = "2x"
-            env["LARP_REFLEX"] = "boost"
 
             self._update_launch_ps1_env(
                 env,
@@ -552,25 +606,30 @@ class ConfigManager:
             # Keep stream_budget safe on 8GB cards when FG is turned on
             opts = self._read_kv(self.options_path)
             sb = opts.get("stream_budget", "default")
-            if sb.isdigit() and int(sb) > 2800 and not is_native_rtx40_plus:
-                self._write_kv_updates(self.options_path, {"stream_budget": "2650"})
+            if sb.isdigit() and int(sb) > 2500 and not is_native_rtx40_plus:
+                self._write_kv_updates(self.options_path, {"stream_budget": "2300"})
 
+            auto_dep_line = (
+                f"\n• 已离线自动释放 {len(deployed_files)} 个内置 DLL（MFGUnlocker + Streamline + nvngx_dlssg，无需手动下载）"
+                if deployed_files
+                else "\n• 已校验 MFGUnlocker + Streamline + nvngx_dlssg 全部组件完整"
+            )
             hags_warn = ""
             if not hags_enabled:
                 hags_warn = "\n\n⚠ 特别提醒：检测到您尚未开启 Windows【硬件加速 GPU 计划 (HAGS)】，请去 Windows 设置 → 系统 → 显示 → 图形设置中开启并重启电脑，否则补帧无法生效！"
 
             if is_native_rtx40_plus:
                 msg = (
-                    "已强制开启 RTX 40/50 系原生 DLSS 2x 补帧 + DLSS 超分 (Preset K) + Reflex Boost！\n"
-                    "（已同时写入 settings.ini 与 launch.ps1 最高优先级环境变量，重启游戏即可生效）"
+                    "已强制开启 RTX 40/50 系原生 DLSS 2x 补帧 + DLSS 超分 (Preset K) + Reflex Boost！"
+                    + auto_dep_line
+                    + "\n• 请务必通过本启动器（或 series-x.cmd）重启游戏生效，且进游戏按 F10 仍可实时微调。"
                     + hags_warn
                 )
             else:
                 msg = (
-                    "已强制开启 RTX 20/30 系 DLSS 2x 补帧（Streamline + MFGUnlocker + DLSS 超分 + Reflex Boost）！\n"
-                    "• 已校验全部 DLL 组件完整\n"
-                    "• 已同时写入 settings.ini 与 launch.ps1 环境变量（绕过设置失效问题）\n"
-                    "• 请务必通过本启动器（或 series-x.cmd）重启游戏生效，勿直接双击 bin\\larp.exe！"
+                    "已强制开启 RTX 20/30 系 DLSS 2x 补帧（Streamline + MFGUnlocker + DLSS 超分 + Reflex Boost）！"
+                    + auto_dep_line
+                    + "\n• 请务必通过本启动器（或 series-x.cmd）重启游戏生效，勿直接双击 bin\\larp.exe！"
                     + hags_warn
                 )
             self._log(f"[DLSS补帧] {msg.splitlines()[0]}")
@@ -776,12 +835,12 @@ class ConfigManager:
             tier_label = "10~12GB 显存模式 (4600 MB)"
             rebalance = False
         elif vram_gb >= 7.0:
-            budget = "2650"
-            tier_label = "8GB 显存防爆清晰模式 (2650 MB)"
+            budget = "2300"
+            tier_label = "8GB 显存防爆清晰模式 (2300 MB)"
             rebalance = True
         else:
-            budget = "2200"
-            tier_label = "6GB 显存稳帧模式 (2200 MB)"
+            budget = "2000"
+            tier_label = "6GB 显存稳帧模式 (2000 MB)"
             rebalance = True
 
         self._write_kv_updates(self.options_path, {"stream_budget": budget})
@@ -789,22 +848,21 @@ class ConfigManager:
         st_updates: dict[str, str] = {
             "texture_detail": "full",
             "texture_level_bias": "-1",
-            "texture_streaming_quality": "ultra" if (ultra_mode or vram_gb >= 11.5) else "high",
-            "texture_upgrades_a_frame": "40" if (ultra_mode or vram_gb >= 11.5) else "20",
+            "texture_streaming_quality": "ultra" if (ultra_mode or vram_gb >= 11.5) else "default",
+            "texture_upgrades_a_frame": "20" if (ultra_mode or vram_gb >= 11.5) else "10",
             "texture_distance_all": "1.5" if (ultra_mode or vram_gb >= 11.5) else "default",
             "texture_distance_high_mat": "0.5" if (ultra_mode or vram_gb >= 11.5) else "default",
-            "deepsurface_quality": "high",
-            "pom_quality": "high",
+            "deepsurface_quality": "high" if (ultra_mode or vram_gb >= 11.5) else "default",
+            "pom_quality": "high" if (ultra_mode or vram_gb >= 11.5) else "default",
             "upscaler_sharpening": "0.4",
             "object_detail_distance": "default",
         }
         if rebalance:
-            # Free ~600-900 MB of non-streamed render-target VRAM so the higher stream_budget fits cleanly
             st_updates.update(
                 {
                     "shadow_particle_shadows": "off",
                     "volumetrics_quality": "medium",
-                    "reflection_quality": "medium",
+                    "reflection_quality": "default",
                     "mirror_quality": "low",
                     "water_reflection_res_x": "512",
                     "water_reflection_res_y": "256",
